@@ -1,3 +1,5 @@
+![ComposerGlass Engine — Dependency resolution. Built in Swift.](https://raw.githubusercontent.com/viames/ComposerGlassEngine/main/.github/assets/cover.jpg)
+
 # ComposerGlass Engine
 
 [English documentation](README.md)
