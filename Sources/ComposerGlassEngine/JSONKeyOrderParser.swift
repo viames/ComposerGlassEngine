@@ -4,14 +4,30 @@ import Foundation
 /// Composer preserves the order of nested metadata such as `autoload` and
 /// `support` when it writes `installed.json`, while Swift dictionaries do not.
 struct JSONKeyOrderParser {
+  struct Member {
+    let key: String
+    let keyRange: Range<Int>
+    let value: Range<Int>
+
+    var start: Int { keyRange.lowerBound }
+  }
+
   private var bytes: [UInt8]
+  private var tracksMembers = false
   private var index = 0
   private(set) var orders: [String: [String]] = [:]
+  private var members: [String: [Member]] = [:]
 
   static func parse(_ data: Data) -> [String: [String]] {
     var parser = JSONKeyOrderParser(bytes: Array(data))
     try? parser.parseValue(path: "")
     return parser.orders
+  }
+
+  static func objectMembers(_ data: Data) throws -> [String: [Member]] {
+    var parser = JSONKeyOrderParser(bytes: Array(data), tracksMembers: true)
+    try parser.parseValue(path: "")
+    return parser.members
   }
 
   private mutating func parseValue(path: String) throws {
@@ -33,22 +49,32 @@ struct JSONKeyOrderParser {
     index += 1
     skipWhitespace()
     var keys: [String] = []
+    var objectMembers: [Member] = []
     if consume(0x7D) {
       orders[path] = keys
+      if tracksMembers { members[path] = [] }
       return
     }
     while true {
       skipWhitespace()
+      let keyStart = index
       let key = try parseString()
+      let keyEnd = index
       keys.append(key)
       skipWhitespace()
       guard consume(0x3A) else { throw ParseError.invalidJSON }
+      skipWhitespace()
+      let valueStart = index
       try parseValue(path: childPath(path, key))
+      if tracksMembers {
+        objectMembers.append(Member(key: key, keyRange: keyStart..<keyEnd, value: valueStart..<index))
+      }
       skipWhitespace()
       if consume(0x7D) { break }
       guard consume(0x2C) else { throw ParseError.invalidJSON }
     }
     orders[path] = keys
+    if tracksMembers { members[path] = objectMembers }
   }
 
   private mutating func parseArray(path: String) throws {

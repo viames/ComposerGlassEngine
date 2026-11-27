@@ -9,6 +9,47 @@ versions may contain source-breaking API improvements.
 
 ### Changed
 
+- Match Composer audit scopes for installed and locked dependencies,
+  including direct dependencies and the runtime graph. Emit Composer audit
+  JSON with policy findings, ignored advisory reasons, and normalized dates.
+- Match selective-update wildcard handling and warnings for unmatched package
+  names. Audit installed versions after successful native updates.
+- Compare maintenance and inspection commands against Composer 2.11.3 on
+  FreshRSS, BookStack, and Symfony Demo. Match installed package text and JSON
+  output and report publish, lockfile, and strict validation results.
+- Infer the autoload development mode from the last install, preserve byte
+  sequences in legacy PHP class names, and filter optimized classmaps by
+  PSR-0/4 while reporting project mapping violations.
+- Match Composer's install, require, and remove lockfile and exit behavior on
+  FreshRSS, BookStack, and Symfony Demo. Preserve pinned transitive packages
+  during require and report removals retained by another dependency.
+- Install compatible stale lockfiles with a warning and reject missing
+  requirements or platform conflicts before modifying vendor. Support
+  Composer-relative autoload paths and legacy encodings in PHP classmaps.
+- Publish cached ZIP archives and their integrity digests together so
+  concurrent installations can safely share the cache.
+- Resolve package rules with a native SAT solver using watched literals,
+  learned clauses, and nonchronological backtracking. Compare complex
+  package graphs with Composer 2.11.3 and check complete lockfile bytes.
+- Re-solve the selected packages for runtime-only requirements to classify
+  lockfile sections, including graphs with multiple virtual providers.
+
+- Apply project advisory, malware, abandonment, cooldown, and custom HTTPS
+  policies during native resolution, install, and audit according to scope.
+- Honor fixed root links, named branches, explicit aliases, and transitive
+  unlocks while keeping unselected root packages locked.
+- Preserve Composer's nested metadata order and omit null archive attributes.
+  Add a live parity harness covering four public projects.
+
+- Advanced the behavioral reference to Composer `2.11.3` and its plugin API
+  to `2.11.0`. Lock generation includes publication timestamps and hashes
+  project policy settings, with a byte-for-byte reference fixture from Composer.
+- Partial updates, require, and remove preserve locked versions outside the
+  operation's package scope. Show, outdated, and audit read installed package
+  metadata. Outdated respects the target platform and dependency cooldown.
+- ZIP extraction recognizes operating system metadata around archive roots.
+  Binary proxy generation validates paths and interpreter declarations.
+
 - `composer.lock` generation now matches official Composer serialization byte
   for byte for the supported feature set, including key escaping, package and
   nested attribute order, exact field presence, keyword sorting, whitespace,

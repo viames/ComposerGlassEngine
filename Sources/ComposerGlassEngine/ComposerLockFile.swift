@@ -188,6 +188,13 @@ public struct ComposerLockFile: Equatable, Sendable {
     fields[section.lockKey] = .array(
       sortedPackages.map { .object($0.fields) }
     )
+    let prefix = "/" + section.lockKey + "/"
+    jsonKeyOrders = jsonKeyOrders.filter { !$0.key.hasPrefix(prefix) }
+    for (index, package) in sortedPackages.enumerated() {
+      for (path, order) in package.jsonKeyOrders {
+        jsonKeyOrders[prefix + String(index) + path] = order
+      }
+    }
   }
 
   public mutating func updateContentHash(from composerJSON: Data) throws {
@@ -219,25 +226,24 @@ public struct ComposerLockFile: Equatable, Sendable {
   }
 
   mutating func preserveJSONKeyOrder(from existing: ComposerLockFile) throws {
-    jsonKeyOrders = existing.jsonKeyOrders.filter { path, _ in
-      !ComposerLockSection.allCases.contains { section in
-        path == "/\(section.lockKey)" || path.hasPrefix("/\(section.lockKey)/")
-      }
-    }
-
+    let previous = try existing.packages() + existing.packages(in: .development)
+    let existingByName = Dictionary(previous.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
     for section in ComposerLockSection.allCases {
-      let existingPackages = try existing.packages(in: section)
-      let existingByName = Dictionary(
-        uniqueKeysWithValues: existingPackages.map { ($0.name, $0.jsonKeyOrders) }
-      )
       for (index, package) in try packages(in: section).enumerated() {
-        guard let orders = existingByName[package.name] else { continue }
+        guard let previous = existingByName[package.name], previous.version == package.version else {
+          continue
+        }
         let prefix = "/\(section.lockKey)/\(index)"
-        for (path, order) in orders {
+        for (path, order) in previous.jsonKeyOrders
+        where !path.isEmpty && jsonKeyOrders[prefix + path] == nil {
           jsonKeyOrders[prefix + path] = order
         }
       }
     }
+  }
+
+  mutating func orderKeys(_ keys: [String], for field: String) {
+    jsonKeyOrders["/" + field] = keys
   }
 
   private init(

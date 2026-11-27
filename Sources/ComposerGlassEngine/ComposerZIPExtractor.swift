@@ -143,7 +143,12 @@ public struct ComposerZIPExtractor: Sendable {
       }
     }
 
-    let topLevelComponents = Set(entries.compactMap { $0.components.first })
+    let topLevelComponents = Set(entries.compactMap { $0.components.first }).filter {
+      $0.range(
+        of: #"^(?:\._.*|\.DS_Store|__MACOSX|\.AppleDouble|\.fseventsd|\.Spotlight-V100|\.Trashes|(?i:thumbs\.db|desktop\.ini))$"#,
+        options: .regularExpression
+      ) == nil
+    }
     let contentRootURL: URL
     if topLevelComponents.count == 1, let component = topLevelComponents.first {
       let candidate = destinationURL.appendingPathComponent(component, isDirectory: true)

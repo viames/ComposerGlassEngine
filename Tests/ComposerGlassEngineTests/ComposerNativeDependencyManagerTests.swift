@@ -46,6 +46,7 @@ struct ComposerNativeDependencyManagerTests {
         atPath: projectURL.appendingPathComponent("composer.lock").path))
     #expect(
       !FileManager.default.fileExists(atPath: projectURL.appendingPathComponent("vendor").path))
+
   }
 
   @Test("Remove updates the manifest and can restore the preceding installed state")
@@ -76,6 +77,76 @@ struct ComposerNativeDependencyManagerTests {
       try Data(contentsOf: projectURL.appendingPathComponent("composer.json")) == installedManifest)
     #expect(
       try Data(contentsOf: projectURL.appendingPathComponent("composer.lock")) == installedLock)
+  }
+
+  @Test("Require and remove preserve tabs, CRLF and unrelated manifest bytes")
+  func preservesManifestLayoutAcrossDependencyEdits() async throws {
+    let projectURL = try temporaryDirectory()
+    defer { removeNativeTestArtifacts(for: projectURL) }
+    let manifestURL = projectURL.appendingPathComponent("composer.json")
+    let original = Data(([
+      "{", "\t\"name\": \"example/project\",", "\t\"require\": {",
+      "\t\t\"vendor/first\":\"^1\"", "\t},", "\t\"keywords\": [\"one\", \"two\"]", "}", "",
+    ].joined(separator: "\r\n")).utf8)
+    try original.write(to: manifestURL)
+    let source = DependencyStubSource(packages: [
+      "vendor/first": [try metapackage("vendor/first", "1.1.0")],
+      "vendor/second": [try metapackage("vendor/second", "1.2.0")],
+    ])
+    let manager = try makeManager(source: source, projectURL: projectURL)
+
+    let addition = try await manager.perform(
+      .require(package: "vendor/second", constraint: "^1", development: false), in: projectURL)
+    let expected = String(decoding: original, as: UTF8.self).replacingOccurrences(
+      of: "\"vendor/first\":\"^1\"", with: "\"vendor/first\":\"^1\",\r\n\t\t\"vendor/second\": \"^1\"")
+    #expect(try Data(contentsOf: manifestURL) == Data(expected.utf8))
+
+    let removal = try await manager.perform(.remove(package: "vendor/second"), in: projectURL)
+    #expect(try Data(contentsOf: manifestURL) == original)
+    try await manager.rollback(try #require(removal.mutation))
+    #expect(try Data(contentsOf: manifestURL) == Data(expected.utf8))
+    try await manager.rollback(try #require(addition.mutation))
+    #expect(try Data(contentsOf: manifestURL) == original)
+  }
+
+  @Test("An incomplete backup or a vendor conflict leaves all current project files in place")
+  func rejectsIncompleteBackupAndVendorConflict() async throws {
+    let projectURL = try temporaryDirectory()
+    defer { removeNativeTestArtifacts(for: projectURL) }
+    let manifestURL = projectURL.appendingPathComponent("composer.json")
+    let lockURL = projectURL.appendingPathComponent("composer.lock")
+    try Data(#"{"require":{"vendor/library":"^1.0"}}"#.utf8).write(to: manifestURL)
+    let source = DependencyStubSource(packages: [
+      "vendor/library": [try metapackage("vendor/library", "1.2.0")]
+    ])
+    let manager = try makeManager(source: source, projectURL: projectURL)
+    _ = try await manager.perform(.updateAll, in: projectURL)
+    let removal = try await manager.perform(.remove(package: "vendor/library"), in: projectURL)
+    let mutation = try #require(removal.mutation)
+    let installedManifest = try Data(contentsOf: manifestURL)
+    let installedLock = try Data(contentsOf: lockURL)
+    let installedAutoload = projectURL.appendingPathComponent("vendor/autoload.php")
+    let autoload = try Data(contentsOf: installedAutoload)
+    let lockBackupURL = mutation.backupDirectoryURL.appendingPathComponent("composer.lock")
+    let lockBackup = try Data(contentsOf: lockBackupURL)
+    try FileManager.default.removeItem(at: lockBackupURL)
+
+    await #expect(throws: CocoaError.self) { try await manager.rollback(mutation) }
+    #expect(try Data(contentsOf: manifestURL) == installedManifest)
+    #expect(try Data(contentsOf: lockURL) == installedLock)
+    #expect(try Data(contentsOf: installedAutoload) == autoload)
+
+    try lockBackup.write(to: lockBackupURL)
+    let modifiedAutoload = autoload + Data("\n// Changed by the project\n".utf8)
+    try modifiedAutoload.write(to: installedAutoload)
+    await #expect(throws: ComposerVendorTransactionError.self) { try await manager.rollback(mutation) }
+    #expect(try Data(contentsOf: manifestURL) == installedManifest)
+    #expect(try Data(contentsOf: lockURL) == installedLock)
+    #expect(try Data(contentsOf: installedAutoload) == modifiedAutoload)
+
+    try autoload.write(to: installedAutoload)
+    try await manager.rollback(mutation)
+    #expect(try Data(contentsOf: lockURL) == lockBackup)
   }
 
   @Test("A selective dry run keeps unrelated locked root packages pinned")
@@ -117,14 +188,69 @@ struct ComposerNativeDependencyManagerTests {
       try result.lockFile.packages().map { $0.name + "@" + $0.version } == [
         "vendor/a@2.0.0", "vendor/b@1.0.0",
       ])
+    let glob = try await manager.perform(
+      .updateSelected(packages: ["VENDOR/*", "vendor/absent"], withDependencies: false),
+      in: projectURL, dryRun: true
+    )
+    #expect(try glob.lockFile.packages().map(\.version) == ["2.0.0", "2.0.0"])
+    let unmatched = try await manager.perform(
+      .updateSelected(packages: ["vendor/absent"], withDependencies: false),
+      in: projectURL, dryRun: true
+    )
+    #expect(try unmatched.lockFile.packages().map(\.version) == ["1.0.0", "1.0.0"])
     #expect(
       try Data(contentsOf: projectURL.appendingPathComponent("composer.json")) == manifestData)
     #expect(
       !FileManager.default.fileExists(atPath: projectURL.appendingPathComponent("vendor").path))
   }
 
-  @Test("Removing an undeclared package fails without changing the project")
-  func rejectsRemovingUndeclaredPackage() async throws {
+  @Test("Require preserves locked transitive versions and recommends a full 0.x constraint")
+  func requiresWithLockedTransitiveDependency() async throws {
+    let projectURL = try temporaryDirectory()
+    defer { removeNativeTestArtifacts(for: projectURL) }
+    let manifest = Data(#"{"require":{"vendor/root":"^1"}}"#.utf8)
+    try manifest.write(to: projectURL.appendingPathComponent("composer.json"))
+    let root = try metapackage("vendor/root", "1.0.0", requirements: ["vendor/shared": "*"])
+    let old = try metapackage("vendor/shared", "1.0.0")
+    let lock = try ComposerLockFile(
+      contentHash: ComposerContentHash.compute(from: manifest),
+      packages: [root, old].map { try ComposerLockedPackage(name: $0.name, version: $0.version, fields: $0.fields) }
+    )
+    try lock.encoded().write(to: projectURL.appendingPathComponent("composer.lock"))
+    let manager = try makeManager(source: DependencyStubSource(packages: [
+      "vendor/root": [root],
+      "vendor/shared": [old, try metapackage("vendor/shared", "2.0.0")],
+      "vendor/new": [try metapackage("vendor/new", "0.4.2", requirements: ["vendor/shared": "*"])],
+    ]), projectURL: projectURL)
+
+    let result = try await manager.perform(.require(package: "vendor/new", constraint: nil, development: false), in: projectURL)
+    #expect(try result.manifest.requirements()["vendor/new"] == "^0.4.2")
+    #expect(try result.lockFile.packages().first { $0.name == "vendor/shared" }?.version == "1.0.0")
+  }
+
+  @Test("Remove keeps a transitive package, reports exit 2, and preserves rollback")
+  func reportsRetainedTransitiveRemoval() async throws {
+    let projectURL = try temporaryDirectory()
+    defer { removeNativeTestArtifacts(for: projectURL) }
+    let manifest = Data(#"{"require":{"vendor/root":"^1","vendor/shared":"^1"}}"#.utf8)
+    try manifest.write(to: projectURL.appendingPathComponent("composer.json"))
+    let manager = try makeManager(source: DependencyStubSource(packages: [
+      "vendor/root": [try metapackage("vendor/root", "1.0.0", requirements: ["vendor/shared": "^1"])],
+      "vendor/shared": [try metapackage("vendor/shared", "1.0.0")],
+    ]), projectURL: projectURL)
+    _ = try await manager.perform(.updateAll, in: projectURL)
+
+    let removal = try await manager.perform(.remove(package: "vendor/shared"), in: projectURL)
+    #expect(removal.exitCode == 2)
+    #expect(removal.retainedRemoval == "vendor/shared")
+    #expect(try removal.manifest.requirements()["vendor/shared"] == nil)
+    #expect(try removal.lockFile.packages().contains { $0.name == "vendor/shared" })
+    try await manager.rollback(try #require(removal.mutation))
+    #expect(try Data(contentsOf: projectURL.appendingPathComponent("composer.json")) == manifest)
+  }
+
+  @Test("Removing an absent package succeeds without changing manifest requirements")
+  func removesAbsentPackage() async throws {
     let projectURL = try temporaryDirectory()
     defer { removeNativeTestArtifacts(for: projectURL) }
     let manifestData = Data(#"{"name":"example/project"}"#.utf8)
@@ -132,9 +258,8 @@ struct ComposerNativeDependencyManagerTests {
     let manager = try makeManager(
       source: DependencyStubSource(packages: [:]), projectURL: projectURL)
 
-    await #expect(throws: ComposerNativeDependencyError.packageNotRequired("vendor/missing")) {
-      try await manager.perform(.remove(package: "vendor/missing"), in: projectURL)
-    }
+    let removal = try await manager.perform(.remove(package: "vendor/missing"), in: projectURL)
+    #expect(removal.exitCode == 0)
 
     #expect(
       try Data(contentsOf: projectURL.appendingPathComponent("composer.json")) == manifestData)
@@ -226,12 +351,13 @@ struct ComposerNativeDependencyManagerTests {
     )
   }
 
-  private func metapackage(_ name: String, _ version: String) throws
+  private func metapackage(_ name: String, _ version: String, requirements: [String: String] = [:]) throws
     -> ComposerRepositoryPackage
   {
     try ComposerRepositoryPackage(
       name: name,
       version: version,
+      requirements: requirements,
       additionalFields: ["type": .string("metapackage")]
     )
   }

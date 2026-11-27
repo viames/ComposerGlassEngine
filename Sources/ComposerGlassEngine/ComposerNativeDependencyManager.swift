@@ -6,8 +6,8 @@ public enum ComposerNativeDependencyError: Error, Equatable, Sendable {
   case composerManifestMissing(URL)
   case composerLockMissing(URL)
   case invalidPackageName(String)
+  case packageVersionUndetermined(String)
   case packageNotLocked(String)
-  case packageNotRequired(String)
   case interruptedMutationExists(URL)
   case invalidMutationJournal(URL)
   case rollbackConflict(URL)
@@ -17,7 +17,7 @@ public enum ComposerNativeDependencyOperation: Equatable, Sendable {
   case updateAll
   case updateSelected(packages: [String], withDependencies: Bool)
   case require(package: String, constraint: String?, development: Bool)
-  case remove(package: String)
+  case remove(package: String, development: Bool? = nil)
 }
 
 public enum ComposerNativeDependencyEvent: Equatable, Sendable {
@@ -26,6 +26,10 @@ public enum ComposerNativeDependencyEvent: Equatable, Sendable {
   case resolvingPackage(name: String, candidateCount: Int)
   case tryingVersion(package: String, version: String)
   case backtracking(package: String, version: String)
+  case policySourcesUnavailable
+  case updateSelectionUnmatched(pattern: String, platformOnly: Bool)
+  case postUpdateAudit(ComposerNativeAuditResult)
+  case postUpdateAuditUnavailable
   case writingProjectFiles
   case installing(ComposerNativeInstallEvent)
   case completed
@@ -62,19 +66,24 @@ public struct ComposerNativeDependencyResult: Equatable, Sendable {
   public let installResult: ComposerNativeInstallResult?
   public let mutation: ComposerNativeMutationResult?
   public let isDryRun: Bool
+  public let retainedRemoval: String?
+
+  public var exitCode: Int32 { retainedRemoval == nil ? 0 : 2 }
 
   public init(
     manifest: ComposerManifest,
     lockFile: ComposerLockFile,
     installResult: ComposerNativeInstallResult?,
     mutation: ComposerNativeMutationResult?,
-    isDryRun: Bool
+    isDryRun: Bool,
+    retainedRemoval: String? = nil
   ) {
     self.manifest = manifest
     self.lockFile = lockFile
     self.installResult = installResult
     self.mutation = mutation
     self.isDryRun = isDryRun
+    self.retainedRemoval = retainedRemoval
   }
 }
 
@@ -138,7 +147,8 @@ public actor ComposerNativeDependencyManager {
     var vendor: VendorRecord?
   }
 
-  private let resolver: ComposerDependencyResolver
+  private let source: any ComposerPackageSource
+  private let platform: ComposerResolutionPlatform
   private let installer: ComposerNativeInstaller
   private let lockGenerator: ComposerLockGenerator
   private let fileManager: FileManager
@@ -152,7 +162,8 @@ public actor ComposerNativeDependencyManager {
     lockGenerator: ComposerLockGenerator = ComposerLockGenerator(),
     stateStorage: ComposerNativeStateStorage = .applicationSupport
   ) {
-    self.resolver = ComposerDependencyResolver(source: source, platform: platform)
+    self.source = source
+    self.platform = platform
     self.installer = installer
     self.lockGenerator = lockGenerator
     self.fileManager = FileManager()
@@ -168,7 +179,8 @@ public actor ComposerNativeDependencyManager {
     stateStorage: ComposerNativeStateStorage = .applicationSupport,
     interruptionPoint: ComposerNativeDependencyManagerInterruptionPoint?
   ) {
-    self.resolver = ComposerDependencyResolver(source: source, platform: platform)
+    self.source = source
+    self.platform = platform
     self.installer = installer
     self.lockGenerator = lockGenerator
     self.fileManager = FileManager()
@@ -180,6 +192,8 @@ public actor ComposerNativeDependencyManager {
     _ operation: ComposerNativeDependencyOperation,
     in projectDirectoryURL: URL,
     dryRun: Bool = false,
+    includeDevelopmentPackages: Bool = true,
+    auditAfterUpdate: Bool = false,
     progress: (@Sendable (ComposerNativeDependencyEvent) async -> Void)? = nil
   ) async throws -> ComposerNativeDependencyResult {
     let projectURL = projectDirectoryURL.resolvingSymlinksInPath().standardizedFileURL
@@ -191,43 +205,37 @@ public actor ComposerNativeDependencyManager {
     let manifestURL = projectURL.appendingPathComponent("composer.json")
     let lockURL = projectURL.appendingPathComponent("composer.lock")
     let originalManifestData = try Data(contentsOf: manifestURL)
-    var manifest = try ComposerManifest.decode(from: originalManifestData)
+    let originalManifest = try ComposerManifest.decode(from: originalManifestData)
+    var manifest = originalManifest
     let originalLock = try existingLockIfRequired(operation, at: lockURL)
 
     try mutateManifest(&manifest, for: operation)
     await progress?(.resolving)
-    var resolution = try await resolve(
-      manifest: manifest,
-      operation: operation,
-      existingLock: originalLock,
-      progress: progress
-    )
-
-    if case .require(let package, nil, let development) = operation {
-      guard let selected = resolution.packages.first(where: { $0.package.name == package }) else {
-        throw ComposerLockGeneratorError.resolvedPackageMissing(package)
+    let resolution: ComposerResolutionResult
+    do {
+      resolution = try await resolve(
+        manifest: manifest, operation: operation, existingLock: originalLock, progress: progress
+      )
+    } catch let ComposerDependencyResolverError.resolutionFailed(problem)
+      where problem.reason == .packageNotFound
+    {
+      if case .require(let package, nil, _) = operation, problem.package == package {
+        throw ComposerNativeDependencyError.packageVersionUndetermined(package)
       }
+      throw ComposerDependencyResolverError.resolutionFailed(problem)
+    }
+
+    if case .require(let package, nil, let development) = operation,
+      let selected = resolution.packages.first(where: { $0.package.name == package })
+    {
       try manifest.setRequirement(
         package: package,
         constraint: Self.suggestedConstraint(for: selected),
         in: development ? .development : .runtime
       )
-      resolution = try await resolver.resolve(
-        manifest: manifest,
-        includeDevelopmentRequirements: true,
-        progress: { event in
-          await progress?(Self.dependencyEvent(for: event))
-        }
-      )
     }
 
-    let manifestData: Data
-    let originalManifest = try ComposerManifest.decode(from: originalManifestData)
-    if manifest.fields == originalManifest.fields {
-      manifestData = originalManifestData
-    } else {
-      manifestData = try manifest.encoded(prettyPrinted: true)
-    }
+    let manifestData = try manifest.applyingDependencyEdits(to: originalManifestData, from: originalManifest)
     let lockFile = try lockGenerator.generate(
       manifest: manifest,
       manifestData: manifestData,
@@ -245,6 +253,15 @@ public actor ComposerNativeDependencyManager {
         isDryRun: true
       )
     }
+    let retainedRemoval: String?
+    if case .remove(let package, _) = operation {
+      let name = package.lowercased()
+      let installed = try lockFile.packages()
+        + (includeDevelopmentPackages ? lockFile.packages(in: .development) : [])
+      retainedRemoval = installed.contains { $0.name == name } ? name : nil
+    } else {
+      retainedRemoval = nil
+    }
 
     try Task.checkCancellation()
     let journalURL = try activeJournalURL(in: projectURL)
@@ -253,42 +270,62 @@ public actor ComposerNativeDependencyManager {
       manifestData: manifestData,
       lockData: lockData
     )
-    var filesWereWritten = false
+    var installedVendor: ComposerVendorTransactionResult?
     do {
       await progress?(.writingProjectFiles)
-      try manifestData.write(to: manifestURL, options: .atomic)
-      try lockData.write(to: lockURL, options: .atomic)
-      filesWereWritten = true
       var writtenJournal = journal
       writtenJournal.phase = .filesWritten
       try write(writtenJournal, to: journalURL)
+      if manifestData != originalManifestData {
+        try manifestData.write(to: manifestURL, options: .atomic)
+      }
+      try lockData.write(to: lockURL, options: .atomic)
       if interruptionPoint == .afterProjectFilesWritten {
         throw ComposerNativeDependencyManagerTestError.simulatedInterruption
       }
       try Task.checkCancellation()
 
-      let installResult = try await installer.install(projectDirectoryURL: projectURL) { event in
+      let installResult = try await installer.install(
+        projectDirectoryURL: projectURL,
+        options: .init(includeDevelopmentPackages: includeDevelopmentPackages)
+      ) { event in
         await progress?(.installing(event))
       }
+      installedVendor = installResult.transaction
       if interruptionPoint == .afterVendorInstalled {
         throw ComposerNativeDependencyManagerTestError.simulatedInterruption
       }
       writtenJournal.vendor = VendorRecord(installResult.transaction)
       let mutation = try completeMutation(writtenJournal, activeJournalURL: journalURL)
+      if auditAfterUpdate, let repository = source as? ComposerRepositoryClient {
+        do {
+          let audit = try await ComposerSecurityAdvisoryClient(policyRepository: repository).auditInstalled(
+            projectDirectoryURL: projectURL, manifest: manifest, locked: false,
+            includeDevelopmentPackages: includeDevelopmentPackages
+          )
+          await progress?(.postUpdateAudit(audit))
+        } catch {
+          // Dependency changes are already committed. Reporting failures must
+          // leave the installed state and its completed rollback journal intact.
+          await progress?(.postUpdateAuditUnavailable)
+        }
+      }
       await progress?(.completed)
       return ComposerNativeDependencyResult(
         manifest: manifest,
         lockFile: lockFile,
         installResult: installResult,
         mutation: mutation,
-        isDryRun: false
+        isDryRun: false,
+        retainedRemoval: retainedRemoval
       )
     } catch ComposerNativeDependencyManagerTestError.simulatedInterruption {
       throw ComposerNativeDependencyManagerTestError.simulatedInterruption
     } catch {
-      if filesWereWritten {
-        try? restoreProjectFiles(from: journal)
+      if let installedVendor {
+        try await installer.rollback(installedVendor)
       }
+      try restoreProjectFiles(from: journal)
       try? fileManager.removeItem(at: journalURL)
       try? fileManager.removeItem(at: URL(fileURLWithPath: journal.backupPath))
       throw error
@@ -299,24 +336,34 @@ public actor ComposerNativeDependencyManager {
     let projectURL = mutation.projectDirectoryURL.resolvingSymlinksInPath().standardizedFileURL
     let manifestURL = projectURL.appendingPathComponent("composer.json")
     let lockURL = projectURL.appendingPathComponent("composer.lock")
-    guard try digestOfFile(at: manifestURL) == mutation.installedManifestDigest,
-      try digestOfFile(at: lockURL) == mutation.installedLockDigest
+    let installedManifest = try readInstalledFile(at: manifestURL)
+    let installedLock = try readInstalledFile(at: lockURL)
+    guard Self.digest(installedManifest) == mutation.installedManifestDigest,
+      Self.digest(installedLock) == mutation.installedLockDigest
     else {
       throw ComposerNativeDependencyError.rollbackConflict(projectURL)
     }
     let recordURL = mutation.backupDirectoryURL.appendingPathComponent("mutation.json")
     let journal = try readJournal(at: recordURL)
-    guard journal.identifier == mutation.identifier else {
+    guard journal.identifier == mutation.identifier,
+      journal.projectPath == projectURL.path,
+      journal.backupPath == mutation.backupDirectoryURL.path,
+      journal.vendor?.result == mutation.vendorTransaction
+    else {
       throw ComposerNativeDependencyError.invalidMutationJournal(recordURL)
     }
 
-    try await installer.rollback(mutation.vendorTransaction)
+    let backup = try readProjectBackup(from: journal)
     do {
-      try restoreProjectFiles(from: journal)
-      try fileManager.removeItem(at: mutation.backupDirectoryURL)
+      try restoreFile(backup.manifest, at: manifestURL)
+      try restoreFile(backup.lock, at: lockURL)
+      try await installer.rollback(mutation.vendorTransaction)
     } catch {
+      try restoreFile(installedManifest, at: manifestURL)
+      try restoreFile(installedLock, at: lockURL)
       throw error
     }
+    try? fileManager.removeItem(at: mutation.backupDirectoryURL)
   }
 
   public func completedMutations(
@@ -396,57 +443,89 @@ public actor ComposerNativeDependencyManager {
     existingLock: ComposerLockFile?,
     progress: (@Sendable (ComposerNativeDependencyEvent) async -> Void)?
   ) async throws -> ComposerResolutionResult {
-    guard case .updateSelected(let packages, let withDependencies) = operation,
-      let existingLock
-    else {
-      return try await resolver.resolve(
-        manifest: manifest,
-        includeDevelopmentRequirements: true,
-        progress: { event in
-          await progress?(Self.dependencyEvent(for: event))
-        }
-      )
-    }
-
-    let selected = Set(packages)
-    let lockedPackages = try existingLock.packages() + existingLock.packages(in: .development)
-    let lockedByName = Dictionary(uniqueKeysWithValues: lockedPackages.map { ($0.name, $0) })
-    for package in selected where lockedByName[package] == nil {
-      throw ComposerNativeDependencyError.packageNotLocked(package)
-    }
-    let unlocked =
-      withDependencies
-      ? try dependencyClosure(startingAt: selected, lockedByName: lockedByName)
-      : selected
-    var resolutionManifest = manifest
-    let runtimeRequirements = try manifest.requirements()
-    let developmentRequirements = try manifest.requirements(in: .development)
-    for package in lockedPackages where !unlocked.contains(package.name) {
-      if let constraint = runtimeRequirements[package.name] {
-        try resolutionManifest.setRequirement(
-          package: package.name,
-          constraint: constraint + " =" + package.version
-        )
-      } else if let constraint = developmentRequirements[package.name] {
-        try resolutionManifest.setRequirement(
-          package: package.name,
-          constraint: constraint + " =" + package.version,
-          in: .development
-        )
-      } else {
-        try resolutionManifest.setRequirement(
-          package: package.name,
-          constraint: "=" + package.version
-        )
-      }
-    }
-    return try await resolver.resolve(
-      manifest: resolutionManifest,
+    let pins = try await pinnedPackages(for: operation, manifest: manifest, lock: existingLock, progress: progress)
+    let evaluator = ComposerPolicyEvaluator(
+      policy: try ComposerProjectPolicy(manifest: manifest),
+      repository: source as? ComposerRepositoryClient
+    )
+    let resolver = ComposerDependencyResolver(
+      source: ProjectPackageSource(upstream: source, lockedPackages: pins, evaluator: evaluator),
+      platform: platform
+    )
+    let result = try await resolver.resolve(
+      manifest: manifest,
       includeDevelopmentRequirements: true,
       progress: { event in
         await progress?(Self.dependencyEvent(for: event))
       }
     )
+    if await evaluator.incomplete { await progress?(.policySourcesUnavailable) }
+    return result
+  }
+
+  private func pinnedPackages(
+    for operation: ComposerNativeDependencyOperation,
+    manifest: ComposerManifest,
+    lock: ComposerLockFile?,
+    progress: (@Sendable (ComposerNativeDependencyEvent) async -> Void)?
+  ) async throws -> [String: ComposerRepositoryPackage] {
+    guard let lock else { return [:] }
+    let locked = try lock.packages() + lock.packages(in: .development)
+    let byName = Dictionary(locked.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+    let rootRequirements = try manifest.requirements().merging(manifest.requirements(in: .development)) { _, development in
+      development
+    }
+    let selected: Set<String>
+    let withDependencies: Bool
+    switch operation {
+    case .updateAll:
+      return [:]
+    case .updateSelected(let packages, let includeDependencies):
+      selected = try await selectedPackageNames(
+        packages, locked: Set(byName.keys), roots: Set(rootRequirements.keys), progress: progress
+      )
+      withDependencies = includeDependencies
+    case .require(let package, _, _):
+      selected = [package.lowercased()]
+      withDependencies = false
+    case .remove(let package, _):
+      selected = [package.lowercased()]
+      withDependencies = true
+    }
+
+    let unlocked = withDependencies
+      ? try await dependencyClosure(
+        startingAt: selected, rootRequirements: rootRequirements, lockedByName: byName,
+        minimumStability: ComposerDependencyResolver.parseStability(manifest.minimumStability ?? "stable")
+      )
+      : selected
+    return try byName.filter { !unlocked.contains($0.key) }.mapValues {
+      var package = try ComposerRepositoryPackage.decode(.object($0.fields), expectedName: $0.name)
+      package.jsonKeyOrders = $0.jsonKeyOrders
+      return package
+    }
+  }
+
+  private func selectedPackageNames(
+    _ patterns: [String], locked: Set<String>, roots: Set<String>,
+    progress: (@Sendable (ComposerNativeDependencyEvent) async -> Void)?
+  ) async throws -> Set<String> {
+    let names = locked.union(roots)
+    var selected = Set<String>()
+    for pattern in patterns {
+      try Task.checkCancellation()
+      let expression = NSRegularExpression.escapedPattern(for: pattern)
+        .replacingOccurrences(of: #"\*"#, with: ".*")
+      let matches = names.filter {
+        $0.range(of: "\\A" + expression + "\\z", options: [.regularExpression, .caseInsensitive]) != nil
+      }
+      let packages = matches.filter { !ComposerPlatformPackage.isPlatformName($0) }
+      if packages.isEmpty {
+        await progress?(.updateSelectionUnmatched(pattern: pattern, platformOnly: !matches.isEmpty))
+      }
+      selected.formUnion(packages)
+    }
+    return selected
   }
 
   private static func dependencyEvent(
@@ -471,20 +550,31 @@ public actor ComposerNativeDependencyManager {
       return
     case .require(let package, let constraint, let development):
       try validatePackageName(package)
+      guard package != manifest.name else {
+        throw ComposerNativeDependencyError.invalidPackageName(package)
+      }
+      try manifest.setRequirement(package: package, constraint: nil, in: development ? .runtime : .development)
       try manifest.setRequirement(
         package: package,
         constraint: constraint ?? "*",
         in: development ? .development : .runtime
       )
-    case .remove(let package):
-      try validatePackageName(package)
-      let runtime = try manifest.requirements()
-      let development = try manifest.requirements(in: .development)
-      guard runtime[package] != nil || development[package] != nil else {
-        throw ComposerNativeDependencyError.packageNotRequired(package)
+    case .remove(let package, let development):
+      let name = package.lowercased()
+      try validatePackageName(name)
+      let runtime = try manifest.requirements().keys.first { $0.lowercased() == name }
+      let section: ComposerRequirementSection = (development ?? (runtime == nil)) ? .development : .runtime
+      let key = try manifest.requirements(in: section).keys.first { $0.lowercased() == name }
+      if let key {
+        try manifest.setRequirement(package: key, constraint: nil, in: section)
       }
-      try manifest.setRequirement(package: package, constraint: nil, in: .runtime)
-      try manifest.setRequirement(package: package, constraint: nil, in: .development)
+      if var config = manifest["config"]?.objectValue,
+        var plugins = config["allow-plugins"]?.objectValue,
+        plugins.removeValue(forKey: name) != nil
+      {
+        config["allow-plugins"] = plugins.isEmpty ? nil : .object(plugins)
+        manifest["config"] = .object(config)
+      }
     }
   }
 
@@ -501,22 +591,48 @@ public actor ComposerNativeDependencyManager {
 
   private func dependencyClosure(
     startingAt roots: Set<String>,
-    lockedByName: [String: ComposerLockedPackage]
-  ) throws -> Set<String> {
-    var result = Set<String>()
-    var pending = roots.sorted()
-    while let package = pending.first {
-      pending.removeFirst()
-      guard result.insert(package).inserted, let locked = lockedByName[package] else {
-        continue
-      }
-      pending.append(
-        contentsOf: try locked.requirements().keys.filter {
-          !ComposerPlatformPackage.isPlatformName($0)
-        }.sorted()
-      )
+    rootRequirements: [String: String],
+    lockedByName: [String: ComposerLockedPackage],
+    minimumStability: ComposerStability
+  ) async throws -> Set<String> {
+    let otherRoots = Set(rootRequirements.keys).subtracting(roots)
+    let lockedRequirements = try lockedByName.values.filter { !roots.contains($0.name) }.map {
+      try $0.requirements()
     }
-    return result
+    var pending: [(String, String)] = []
+    for name in roots.sorted(by: >) {
+      let constraints = Set(rootRequirements[name].map { [$0] } ?? lockedRequirements.compactMap { $0[name] })
+      pending += constraints.sorted(by: >).map { (name, $0) }
+    }
+    var processed: [String: Set<String>] = [:]
+    var loaded: [String: [ComposerRepositoryPackage]] = [:]
+    while let (name, requested) = pending.popLast() {
+      try Task.checkCancellation()
+      let text = rootRequirements[name] ?? requested
+      guard !otherRoots.contains(name), !ComposerPlatformPackage.isPlatformName(name),
+        processed[name, default: []].insert(text).inserted
+      else { continue }
+      let constraint = try ComposerConstraint.parse(text)
+      let stability = rootRequirements[name].flatMap(ComposerDependencyResolver.stabilityFlag)
+        ?? minimumStability
+      if loaded[name] == nil {
+        loaded[name] = try await source.packages(named: name, includeDevelopmentVersions: stability == .development)
+        if let locked = lockedByName[name] {
+          pending.append(contentsOf: try locked.requirements().sorted { $0.key > $1.key })
+        }
+      }
+      for package in loaded[name] ?? [] {
+        guard let version = try? ComposerVersion(package.normalizedVersion ?? package.version),
+          version.stability >= stability,
+          constraint.matches(version)
+        else { continue }
+        pending.append(contentsOf: try package.requirements().sorted { $0.key > $1.key })
+        pending.append(contentsOf: try package.replaces().keys.sorted(by: >).compactMap {
+          lockedByName[$0] == nil ? nil : ($0, "*")
+        })
+      }
+    }
+    return Set(processed.keys).union(roots)
   }
 
   private func beginMutation(
@@ -593,34 +709,25 @@ public actor ComposerNativeDependencyManager {
 
   private func restoreProjectFiles(from journal: MutationJournal) throws {
     let projectURL = URL(fileURLWithPath: journal.projectPath)
-    let backupURL = URL(fileURLWithPath: journal.backupPath)
-    try restoreFile(
-      named: "composer.json",
-      existed: journal.manifestExisted,
-      projectURL: projectURL,
-      backupURL: backupURL
-    )
-    try restoreFile(
-      named: "composer.lock",
-      existed: journal.lockExisted,
-      projectURL: projectURL,
-      backupURL: backupURL
-    )
+    let backup = try readProjectBackup(from: journal)
+    try restoreFile(backup.manifest, at: projectURL.appendingPathComponent("composer.json"))
+    try restoreFile(backup.lock, at: projectURL.appendingPathComponent("composer.lock"))
   }
 
-  private func restoreFile(
-    named name: String,
-    existed: Bool,
-    projectURL: URL,
-    backupURL: URL
-  ) throws {
-    let destination = projectURL.appendingPathComponent(name)
-    let backup = backupURL.appendingPathComponent(name)
-    if fileManager.fileExists(atPath: destination.path) {
+  private func readProjectBackup(from journal: MutationJournal) throws -> (manifest: Data?, lock: Data?) {
+    let backupURL = URL(fileURLWithPath: journal.backupPath)
+    let manifest = journal.manifestExisted
+      ? try Data(contentsOf: backupURL.appendingPathComponent("composer.json")) : nil
+    let lock = journal.lockExisted
+      ? try Data(contentsOf: backupURL.appendingPathComponent("composer.lock")) : nil
+    return (manifest, lock)
+  }
+
+  private func restoreFile(_ contents: Data?, at destination: URL) throws {
+    if let contents {
+      try contents.write(to: destination, options: .atomic)
+    } else if fileManager.fileExists(atPath: destination.path) {
       try fileManager.removeItem(at: destination)
-    }
-    if existed {
-      try fileManager.copyItem(at: backup, to: destination)
     }
   }
 
@@ -672,11 +779,11 @@ public actor ComposerNativeDependencyManager {
     }
   }
 
-  private func digestOfFile(at url: URL) throws -> String {
+  private func readInstalledFile(at url: URL) throws -> Data {
     guard fileManager.fileExists(atPath: url.path) else {
       throw ComposerNativeDependencyError.rollbackConflict(url)
     }
-    return Self.digest(try Data(contentsOf: url))
+    return try Data(contentsOf: url)
   }
 
   private static func digest(_ data: Data) -> String {
@@ -684,16 +791,72 @@ public actor ComposerNativeDependencyManager {
   }
 
   private static func suggestedConstraint(for package: ComposerResolvedPackage) -> String {
-    let version = package.parsedVersion
-    if package.package.version.lowercased().hasPrefix("dev-") {
-      return package.package.version
+    let version: ComposerVersion
+    if package.parsedVersion.stability == .development {
+      guard let alias = package.package.branchAlias,
+        let parsed = ComposerDependencyResolver.parseBranchAlias(alias), parsed.major != 9_999_999
+      else { return package.package.version }
+      version = parsed
+    } else {
+      version = package.parsedVersion
     }
-    if version.major > 0 {
-      return "^\(version.major).\(version.minor)"
+    let minor = version.minor == 9_999_999 ? 0 : version.minor
+    let patch = version.patch == 9_999_999 ? 0 : version.patch
+    let base = version.major > 0 ? "^\(version.major).\(minor)" : "^0.\(minor).\(patch)"
+    let flag: String
+    switch version.stability {
+    case .stable: return base
+    case .development: flag = "dev"
+    case .alpha: flag = "alpha"
+    case .beta: flag = "beta"
+    case .releaseCandidate: flag = "RC"
     }
-    if version.minor > 0 {
-      return "^0.\(version.minor)"
+    return base + "@" + flag
+  }
+}
+
+private struct ProjectPackageSource: ComposerVirtualPackageSource {
+  let upstream: any ComposerPackageSource
+  let lockedPackages: [String: ComposerRepositoryPackage]
+  let evaluator: ComposerPolicyEvaluator
+
+  func packages(
+    named packageName: String,
+    includeDevelopmentVersions: Bool
+  ) async throws -> [ComposerRepositoryPackage] {
+    if let package = lockedPackages[packageName] {
+      return try await evaluator.applying(to: [package], scope: .install)
     }
-    return "^0.0.\(version.patch)"
+    let packages = try await upstream.packages(
+      named: packageName,
+      includeDevelopmentVersions: includeDevelopmentVersions
+    )
+    return try await evaluator.applying(to: packages, scope: .update)
+  }
+
+  func providerPackages(
+    for packageName: String,
+    includeDevelopmentVersions: Bool
+  ) async throws -> [ComposerRepositoryPackage] {
+    let locked = try lockedPackages.values.filter {
+      try $0.provides()[packageName] != nil || $0.replaces()[packageName] != nil
+    }
+    let remote: [ComposerRepositoryPackage]
+    if let source = upstream as? any ComposerVirtualPackageSource, source.discoversVirtualCandidates {
+      remote = try await source.providerPackages(
+        for: packageName, includeDevelopmentVersions: includeDevelopmentVersions
+      )
+    } else {
+      remote = []
+    }
+    let groups = Dictionary(grouping: remote.filter { lockedPackages[$0.name] == nil }, by: \.name)
+    var result: [ComposerRepositoryPackage] = []
+    for package in locked.sorted(by: { $0.name < $1.name }) {
+      result += try await evaluator.applying(to: [package], scope: .install)
+    }
+    for group in groups.keys.sorted() {
+      result += try await evaluator.applying(to: groups[group] ?? [], scope: .update)
+    }
+    return result
   }
 }

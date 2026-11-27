@@ -5,6 +5,33 @@ import Testing
 
 @Suite("Composer integration and stress")
 struct ComposerIntegrationStressTests {
+  @Test("An update reproduces every byte of the official Composer 2.11.3 lock")
+  func matchesOfficialComposer2113Lock() async throws {
+    let fixture = try #require(
+      Bundle.module.url(forResource: "Composer2113Project", withExtension: nil, subdirectory: "Fixtures")
+    )
+    let manifestData = try Data(contentsOf: fixture.appendingPathComponent("composer.json"))
+    let reference = try Data(contentsOf: fixture.appendingPathComponent("composer.lock"))
+    let repositoryData = try Data(contentsOf: fixture.appendingPathComponent("packagist.json"))
+    let repository = try JSONDecoder().decode([String: JSONValue].self, from: repositoryData)
+    let packages = try Dictionary(uniqueKeysWithValues: repository.map { name, value in
+      (name, [try ComposerRepositoryPackage.decode(value, expectedName: name)
+        .withRepositoryNotificationURL("https://packagist.org/downloads/")])
+    })
+    let manifest = try ComposerManifest.decode(from: manifestData)
+    let platform = try ComposerResolutionPlatform(packages: ["php": "8.4.1"])
+    let resolver = ComposerDependencyResolver(source: StressPackageSource(packages), platform: platform)
+    let resolution = try await resolver.resolve(manifest: manifest, includeDevelopmentRequirements: true)
+    let generated = try ComposerLockGenerator().generate(
+      manifest: manifest,
+      manifestData: manifestData,
+      resolution: resolution
+    )
+
+    #expect(try generated.encoded() == reference)
+    #expect(try ComposerLockFile.decode(from: reference).encoded() == reference)
+  }
+
   @Test("A realistic project fixture round-trips without losing dependency metadata")
   func readsRealWorldFixture() throws {
     let fixture = Bundle.module.url(

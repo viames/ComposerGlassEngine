@@ -2,12 +2,12 @@
 
 [Documentazione italiana](COMPOSER-UPSTREAM.it.md)
 
-ComposerGlass Engine `0.2.x` uses Composer `2.10.3` as its behavioral
+ComposerGlass Engine `0.2.x` uses Composer `2.11.3` as its behavioral
 compatibility baseline:
 
-- release date: `2026-08-27`;
-- signed upstream tag: `2.10.3`;
-- immutable source commit: `f0de0bf90226853b841672f086d8b58b02332504`;
+- release date: `2026-11-24`;
+- signed upstream tag: `2.11.3`;
+- immutable source commit: `e4a580d4d41edb0eb5a470f441c9780ba49df75f`;
 - upstream repository: <https://github.com/composer/composer>.
 
 The same data is available to automation in `COMPOSER-UPSTREAM.json` and to
@@ -25,7 +25,7 @@ listed in `COMPATIBILITY.md` and in the machine-readable manifest.
 Clone or update an official Composer checkout, then run:
 
 ```sh
-./script/compare_composer_upstream.sh /path/to/composer 2.11.0
+./script/compare_composer_upstream.sh /path/to/composer 2.12.0
 ```
 
 The report groups changed files into solver and package semantics, repository

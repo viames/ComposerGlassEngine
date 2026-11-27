@@ -86,6 +86,7 @@ public struct ComposerRepositoryIndex: Equatable, Sendable {
 public struct ComposerRepositoryPackage: Equatable, Sendable {
   public private(set) var fields: [String: JSONValue]
   var jsonKeyOrders: [String: [String]]
+  var blockedByPolicy: String?
 
   private init(fields: [String: JSONValue]) {
     self.fields = fields
@@ -149,7 +150,20 @@ public struct ComposerRepositoryPackage: Equatable, Sendable {
   }
 
   public var distURL: URL? {
-    endpointURL(for: "dist")
+    guard let template = endpointString(for: "url", in: "dist") else { return nil }
+    let substitutions = [
+      "%package%": name, "%version%": normalizedVersion ?? version,
+      "%prettyVersion%": version, "%reference%": distReference, "%type%": distType,
+    ]
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+    let url = substitutions.reduce(template) { result, item in
+      let characters = item.key == "%package%" ? allowed.union(CharacterSet(charactersIn: "/")) : allowed
+      guard let replacement = item.value?.addingPercentEncoding(withAllowedCharacters: characters) else {
+        return result
+      }
+      return result.replacingOccurrences(of: item.key, with: replacement)
+    }
+    return URL(string: url)
   }
 
   public var distType: String? {
@@ -218,6 +232,36 @@ public struct ComposerRepositoryPackage: Equatable, Sendable {
     guard fields["notification-url"] == nil, let url else { return self }
     var copy = self
     copy.fields["notification-url"] = .string(url)
+    return copy
+  }
+
+  func pinning(reference: String) throws -> Self {
+    var copy = self
+    if case .object(var distribution)? = fields["dist"],
+      let originalURL = distribution["url"]?.stringValue
+    {
+      let oldReference = distribution["reference"]?.stringValue
+      let pinnedURL: String
+      if originalURL.contains("%reference%") || oldReference == reference {
+        pinnedURL = originalURL
+      } else if let oldReference, !oldReference.isEmpty, originalURL.contains(oldReference) {
+        pinnedURL = originalURL.replacingOccurrences(of: oldReference, with: reference)
+      } else if URLComponents(string: originalURL)?.host == "codeberg.org",
+        originalURL.contains("/archive/%prettyVersion%.zip")
+      {
+        pinnedURL = originalURL.replacingOccurrences(of: "%prettyVersion%", with: reference)
+      } else {
+        throw ComposerDependencyResolverError.unsupportedReference(package: name, reference: reference)
+      }
+      distribution["url"] = .string(pinnedURL)
+      distribution["reference"] = .string(reference)
+      if oldReference != reference { distribution["shasum"] = nil }
+      copy.fields["dist"] = .object(distribution)
+    }
+    if case .object(var source)? = fields["source"] {
+      source["reference"] = .string(reference)
+      copy.fields["source"] = .object(source)
+    }
     return copy
   }
 

@@ -72,7 +72,7 @@ enum ComposerJSONWriter {
     }
   }
 
-  private static func encodeString(_ value: String) -> String {
+  static func encodeString(_ value: String) -> String {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.withoutEscapingSlashes]
     let encoded = try! encoder.encode(value)
@@ -115,6 +115,6 @@ enum ComposerJSONWriter {
     "type", "extra", "autoload", "autoload-dev", "notification-url",
     "include-path", "php-ext", "archive", "scripts", "license", "authors",
     "description", "homepage", "keywords", "repositories", "support", "funding",
-    "abandoned", "minimum-stability", "transport-options", "time",
+    "abandoned", "minimum-stability", "transport-options", "time", "published-time",
   ]
 }

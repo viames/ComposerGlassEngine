@@ -14,8 +14,8 @@ ComposerGlass Engine is an independent, unofficial Composer-compatible
 dependency engine written in Swift. It is not affiliated with or endorsed by
 the Composer project.
 
-The current `0.2.x` behavioral baseline is Composer `2.10.3`, tag `2.10.3`, commit
-`f0de0bf90226853b841672f086d8b58b02332504`. See
+The current `0.2.x` behavioral baseline is Composer `2.11.3`, tag `2.11.3`, commit
+`e4a580d4d41edb0eb5a470f441c9780ba49df75f`. See
 [COMPOSER-UPSTREAM.md](COMPOSER-UPSTREAM.md) for the machine-readable reference
 and the future-release comparison workflow.
 
@@ -42,7 +42,7 @@ safe subset of Composer and never execute downloaded package code.
   validation, and duplicate detection.
 - **Resolution:** Composer 2 repository metadata, numeric and development
   versions, common constraint operators, stability policies, transitive
-  backtracking, aliases, conflicts, replacements, providers, and platform
+  SAT solving, aliases, conflicts, replacements, providers, and platform
   packages.
 - **Transport and extraction:** HTTPS-only metadata and distribution access,
   conditional caching, SHA-1/SHA-256 verification, bounded ZIP downloads, and
@@ -127,9 +127,10 @@ if let repositoryURL = URL(string: "https://repo.packagist.org") {
 
 The resolver supports numeric and development package versions, root and
 transitive `require` constraints, platform packages, stability selection,
-cycles, deterministic backtracking, branch aliases, conflicts, replacements,
-and virtual providers. Full Composer SAT equivalence remains outside this
-release; unsupported constraints are never silently accepted.
+cycles, branch aliases, conflicts, replacements, and virtual providers. The
+native SAT solver propagates clauses, learns from conflicts, and backtracks
+to the relevant decision level. The compatibility guide documents the
+supported profile and the differential tests against Composer.
 
 The downloader and extractor currently accept ZIP distributions containing
 stored or DEFLATE entries. Cached content is verified before reuse; extraction

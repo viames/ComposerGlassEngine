@@ -314,25 +314,26 @@ public actor ComposerVendorTransaction {
     }
 
     let discardedURL = backupURL.appendingPathComponent("replaced-vendor", isDirectory: true)
+    let previousURL = backupURL.appendingPathComponent("vendor", isDirectory: true)
+    if journal.replacedExistingVendor, !fileManager.fileExists(atPath: previousURL.path) {
+      throw ComposerVendorTransactionError.invalidBackup(backupURL)
+    }
+    let consumedURL = backupURL.deletingLastPathComponent()
+      .appendingPathComponent(".rolled-back-\(journal.identifier.uuidString)", isDirectory: true)
     try fileManager.moveItem(at: activeURL, to: discardedURL)
     do {
-      let previousURL = backupURL.appendingPathComponent("vendor", isDirectory: true)
       if journal.replacedExistingVendor {
-        guard fileManager.fileExists(atPath: previousURL.path) else {
-          throw ComposerVendorTransactionError.invalidBackup(backupURL)
-        }
         try fileManager.moveItem(at: previousURL, to: activeURL)
       }
-      try fileManager.removeItem(at: discardedURL)
-      try fileManager.removeItem(at: backupURL)
+      try fileManager.moveItem(at: backupURL, to: consumedURL)
     } catch {
-      if !fileManager.fileExists(atPath: activeURL.path),
-        fileManager.fileExists(atPath: discardedURL.path)
-      {
-        try? fileManager.moveItem(at: discardedURL, to: activeURL)
+      if fileManager.fileExists(atPath: activeURL.path) {
+        try fileManager.moveItem(at: activeURL, to: previousURL)
       }
+      try fileManager.moveItem(at: discardedURL, to: activeURL)
       throw error
     }
+    try? fileManager.removeItem(at: consumedURL)
   }
 
   public func completedTransactions(

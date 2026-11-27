@@ -32,15 +32,14 @@ public enum ComposerContentHash {
 
     var relevantFields = rootFields.filter { relevantKeys.contains($0.key) }
     if let config = rootFields.last(where: { $0.key == "config" })?.value,
-      case .object(let configFields) = config,
-      let platform = configFields.last(where: { $0.key == "platform" })?.value
+      case .object(let configFields) = config
     {
-      relevantFields.append(
-        OrderedJSONMember(
-          key: "config",
-          value: .object([OrderedJSONMember(key: "platform", value: platform)])
-        )
-      )
+      let relevantConfig = ["platform", "policy"].compactMap { key in
+        configFields.last { $0.key == key && $0.value != .null }
+      }
+      if !relevantConfig.isEmpty {
+        relevantFields.append(OrderedJSONMember(key: "config", value: .object(relevantConfig)))
+      }
     }
 
     relevantFields.sort { $0.key < $1.key }
@@ -76,6 +75,9 @@ private indirect enum OrderedJSONValue: Equatable, Sendable {
     case .array(let values):
       return "[" + values.map { $0.composerEncoded() }.joined(separator: ",") + "]"
     case .object(let members):
+      // Composer hashes the associative result of json_decode, where an
+      // empty object is indistinguishable from an empty array.
+      if members.isEmpty { return "[]" }
       return "{"
         + members.map {
           Self.encodedString($0.key) + ":" + $0.value.composerEncoded()

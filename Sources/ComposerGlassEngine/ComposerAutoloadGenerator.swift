@@ -17,18 +17,35 @@ public struct ComposerAutoloadGenerationResult: Equatable, Sendable {
   public let packageCount: Int
   public let classmapCount: Int
   public let filesCount: Int
+  public let psrViolations: [ComposerAutoloadPSRViolation]
+  public let optimized: Bool
+  public let authoritative: Bool
 
   public init(
     autoloadURL: URL,
     packageCount: Int,
     classmapCount: Int,
-    filesCount: Int
+    filesCount: Int,
+    psrViolations: [ComposerAutoloadPSRViolation] = [],
+    optimized: Bool = false,
+    authoritative: Bool = false
   ) {
     self.autoloadURL = autoloadURL
     self.packageCount = packageCount
     self.classmapCount = classmapCount
     self.filesCount = filesCount
+    self.psrViolations = psrViolations
+    self.optimized = optimized
+    self.authoritative = authoritative
   }
+}
+
+public struct ComposerAutoloadPSRViolation: Equatable, Sendable {
+  public let className: String
+  public let path: String
+  public let standard: String
+  public let prefix: String
+  public let directory: String
 }
 
 /// Generates Composer-compatible PHP autoload metadata without invoking PHP,
@@ -81,6 +98,27 @@ public struct ComposerAutoloadGenerator {
     let path: PHPPath
   }
 
+  private struct PSRMapping {
+    let standard: String
+    let prefix: String
+    let directory: String
+
+    func matches(_ className: String, path: String) -> Bool {
+      guard className.hasPrefix(prefix) else { return false }
+      let expected: String
+      if standard == "psr-4" {
+        expected = String(className.dropFirst(prefix.count)).replacingOccurrences(of: "\\", with: "/")
+      } else {
+        let pieces = className.split(separator: "\\")
+        guard let last = pieces.last else { return false }
+        expected = (pieces.dropLast().map(String.init) + [last.replacingOccurrences(of: "_", with: "/")])
+          .joined(separator: "/")
+      }
+      let relative = directory.isEmpty ? path : String(path.dropFirst(directory.count + 1))
+      return (relative as NSString).deletingPathExtension == expected
+    }
+  }
+
   private let fileManager: FileManager
 
   public init() {
@@ -92,7 +130,12 @@ public struct ComposerAutoloadGenerator {
     projectDirectoryURL: URL,
     vendorDirectoryURL: URL,
     includeDevelopmentAutoload: Bool = true,
-    regenerateInstalledMetadata: Bool = true
+    regenerateInstalledMetadata: Bool = true,
+    previousVendorDirectoryURL: URL? = nil,
+    optimize: Bool = false,
+    authoritative: Bool = false,
+    installedPlatformPackages: [ComposerLockedPackage]? = nil,
+    excludedPackageNames: Set<String> = []
   ) throws -> ComposerAutoloadGenerationResult {
     var isDirectory: ObjCBool = false
     guard fileManager.fileExists(atPath: vendorDirectoryURL.path, isDirectory: &isDirectory),
@@ -108,18 +151,34 @@ public struct ComposerAutoloadGenerator {
       baseLocation: .project,
       includeDevelopmentAutoload: includeDevelopmentAutoload
     )
-    let packages = dependencySorted(try packageManifests(in: vendorDirectoryURL))
+    let manifests: [PackageManifest]
+    if let installedPlatformPackages {
+      manifests = try installedPlatformPackages.compactMap { package in
+        guard let path = try ComposerInstalledRepository.vendorRelativePath(for: package) else { return nil }
+        return PackageManifest(
+          name: package.name, manifest: ComposerManifest(fields: package.fields),
+          directoryURL: vendorDirectoryURL.appendingPathComponent(path),
+          baseLocation: .package(path), includeDevelopmentAutoload: false
+        )
+      }
+    } else {
+      manifests = try packageManifests(in: vendorDirectoryURL)
+    }
+    let packages = dependencySorted(manifests.filter { !excludedPackageNames.contains($0.name) })
 
     var psr4: [String: [PHPPath]] = [:]
     var psr0: [String: [PHPPath]] = [:]
     var files: [FileAutoload] = []
-    var classmap: [String: PHPPath] = [:]
+    var classmap: [Data: PHPPath] = [:]
+    var violations: [ComposerAutoloadPSRViolation] = []
+    var optimizedMappings: [(PackageManifest, PSRMapping)] = []
     let classmapExclusions = try classmapExclusions(
       in: [rootPackage] + packages,
       includeDevelopmentAutoload: includeDevelopmentAutoload
     )
-    let optimizeAutoloader = rootManifest["config"]?.objectValue?["optimize-autoloader"]?
-      .boolValue == true
+    let config = rootManifest["config"]?.objectValue
+    let authoritative = authoritative || config?["classmap-authoritative"]?.boolValue == true
+    let optimizeAutoloader = optimize || authoritative || config?["optimize-autoloader"]?.boolValue == true
 
     for package in [rootPackage] + packages.reversed() {
       let sections =
@@ -156,22 +215,30 @@ public struct ComposerAutoloadGenerator {
           into: &classmap
         )
         if optimizeAutoloader {
-          try appendOptimizedClassmap(
+          try appendOptimizedMappings(
             autoload["psr-4"],
             field: "\(section).psr-4",
             package: package,
-            exclusions: classmapExclusions,
-            into: &classmap
+            into: &optimizedMappings
           )
-          try appendOptimizedClassmap(
+          try appendOptimizedMappings(
             autoload["psr-0"],
             field: "\(section).psr-0",
             package: package,
-            exclusions: classmapExclusions,
-            into: &classmap
+            into: &optimizedMappings
           )
         }
       }
+    }
+    for (package, mapping) in optimizedMappings.sorted(by: {
+      if $0.1.prefix != $1.1.prefix { return $0.1.prefix > $1.1.prefix }
+      return $0.1.standard > $1.1.standard
+    }) {
+      let skipped = try scanClassmapPath(
+        mapping.directory, package: package, exclusions: classmapExclusions,
+        mapping: mapping, into: &classmap
+      )
+      violations.append(contentsOf: skipped)
     }
     for package in packages + [rootPackage] {
       let sections = package.includeDevelopmentAutoload
@@ -192,7 +259,7 @@ public struct ComposerAutoloadGenerator {
     psr0 = psr0.mapValues(Self.unique)
     files = Self.uniqueFiles(files)
 
-    classmap["Composer\\InstalledVersions"] = PHPPath(
+    classmap[Data("Composer\\InstalledVersions".utf8)] = PHPPath(
       location: .package("composer"),
       relativePath: "InstalledVersions.php"
     )
@@ -216,7 +283,7 @@ public struct ComposerAutoloadGenerator {
     let suffix = try Self.autoloaderSuffix(
       rootManifest: rootManifest,
       projectDirectoryURL: projectDirectoryURL,
-      vendorDirectoryURL: vendorDirectoryURL
+      vendorDirectoryURL: previousVendorDirectoryURL ?? vendorDirectoryURL
     )
     try Self.copyComposerResource("ClassLoader.php", to: composerDirectory)
     try Self.copyComposerResource("LICENSE", to: composerDirectory)
@@ -255,7 +322,8 @@ public struct ComposerAutoloadGenerator {
     let platformCheck = try Self.platformCheckSource(
       rootManifest: rootManifest,
       projectDirectoryURL: projectDirectoryURL,
-      includeDevelopmentPackages: includeDevelopmentAutoload
+      includeDevelopmentPackages: includeDevelopmentAutoload,
+      installedPackages: installedPlatformPackages
     )
     let platformCheckURL = composerDirectory.appendingPathComponent("platform_check.php")
     if let platformCheck {
@@ -267,7 +335,9 @@ public struct ComposerAutoloadGenerator {
       Self.realSource(
         suffix: suffix,
         hasFiles: !files.isEmpty,
-        checksPlatform: platformCheck != nil
+        checksPlatform: platformCheck != nil,
+        authoritative: authoritative,
+        prepend: config?["prepend-autoloader"]?.boolValue != false
       ),
       named: "autoload_real.php",
       to: composerDirectory
@@ -282,7 +352,10 @@ public struct ComposerAutoloadGenerator {
       autoloadURL: autoloadURL,
       packageCount: packages.count,
       classmapCount: classmap.count,
-      filesCount: files.count
+      filesCount: files.count,
+      psrViolations: violations,
+      optimized: optimizeAutoloader,
+      authoritative: authoritative
     )
   }
 
@@ -437,7 +510,7 @@ public struct ComposerAutoloadGenerator {
     field: String,
     package: PackageManifest,
     exclusions: [NSRegularExpression],
-    into classmap: inout [String: PHPPath]
+    into classmap: inout [Data: PHPPath]
   ) throws {
     guard let value else {
       return
@@ -456,7 +529,7 @@ public struct ComposerAutoloadGenerator {
         )
       }
       let relativePath = try validatedRelativePath(path, package: package)
-      try scanClassmapPath(
+      _ = try scanClassmapPath(
         relativePath,
         package: package,
         exclusions: exclusions,
@@ -465,12 +538,11 @@ public struct ComposerAutoloadGenerator {
     }
   }
 
-  private func appendOptimizedClassmap(
+  private func appendOptimizedMappings(
     _ value: JSONValue?,
     field: String,
     package: PackageManifest,
-    exclusions: [NSRegularExpression],
-    into classmap: inout [String: PHPPath]
+    into mappings: inout [(PackageManifest, PSRMapping)]
   ) throws {
     guard case .object(let entries)? = value else {
       if value != nil {
@@ -481,14 +553,11 @@ public struct ComposerAutoloadGenerator {
       }
       return
     }
-    for pathValue in entries.values {
+    let standard = field.hasSuffix("psr-4") ? "psr-4" : "psr-0"
+    for (prefix, pathValue) in entries.sorted(by: { $0.key > $1.key }) {
       for path in try stringList(pathValue, package: package.name, field: field) {
-        try scanClassmapPath(
-          validatedRelativePath(path, package: package),
-          package: package,
-          exclusions: exclusions,
-          into: &classmap
-        )
+        let directory = try validatedRelativePath(path, package: package)
+        mappings.append((package, PSRMapping(standard: standard, prefix: prefix, directory: directory)))
       }
     }
   }
@@ -497,13 +566,15 @@ public struct ComposerAutoloadGenerator {
     _ relativePath: String,
     package: PackageManifest,
     exclusions: [NSRegularExpression],
-    into classmap: inout [String: PHPPath]
-  ) throws {
+    mapping: PSRMapping? = nil,
+    into classmap: inout [Data: PHPPath]
+  ) throws -> [ComposerAutoloadPSRViolation] {
     let targetURL = relativePath.isEmpty
       ? package.directoryURL
       : package.directoryURL.appendingPathComponent(relativePath)
+    var violations: [ComposerAutoloadPSRViolation] = []
+    let packagePath = package.directoryURL.resolvingSymlinksInPath().standardizedFileURL.path
     for fileURL in try phpFiles(at: targetURL) where !isExcluded(fileURL, by: exclusions) {
-      let packagePath = package.directoryURL.resolvingSymlinksInPath().standardizedFileURL.path
       let filePath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
       let relativePrefix = packagePath + "/"
       guard filePath.hasPrefix(relativePrefix) else {
@@ -517,14 +588,26 @@ public struct ComposerAutoloadGenerator {
         location: package.baseLocation,
         relativePath: relativeFilePath
       )
-      for className in try Self.declaredClasses(in: fileURL) {
+      let allClasses = try Self.declaredClasses(in: fileURL)
+      let classes = mapping.map { rule in
+        allClasses.filter { rule.matches(String(decoding: $0, as: UTF8.self), path: relativeFilePath) }
+      } ?? allClasses
+      if let mapping, package.baseLocation == .project, classes.isEmpty {
+        violations += allClasses.map {
+          .init(className: String(decoding: $0, as: UTF8.self), path: "./" + relativeFilePath,
+            standard: mapping.standard, prefix: mapping.prefix,
+            directory: mapping.directory.isEmpty ? "./" : "./" + mapping.directory)
+        }
+      }
+      for className in classes {
         if let existingPath = classmap[className] {
           if existingPath.mapExpression == phpPath.mapExpression { continue }
-          throw ComposerAutoloadGenerationError.duplicateClass(className)
+          throw ComposerAutoloadGenerationError.duplicateClass(String(decoding: className, as: UTF8.self))
         }
         classmap[className] = phpPath
       }
     }
+    return violations
   }
 
   private func classmapExclusions(
@@ -603,22 +686,17 @@ public struct ComposerAutoloadGenerator {
     _ path: String,
     package: PackageManifest
   ) throws -> String {
-    let normalized = path.replacingOccurrences(of: "\\", with: "/")
-      .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    let components = normalized.split(separator: "/", omittingEmptySubsequences: false)
+    let components = path.split(separator: "/")
     guard
       !path.hasPrefix("/"), !path.contains("\\"),
-      !components.contains(".."), !components.contains("."),
-      !components.contains("")
+      !components.contains(".."), !path.utf8.contains(0)
     else {
-      if normalized.isEmpty, path.isEmpty || path == "." || path == "./" {
-        return ""
-      }
       throw ComposerAutoloadGenerationError.unsafePath(
         package: package.name,
         path: path
       )
     }
+    let normalized = components.filter { $0 != "." }.joined(separator: "/")
     let baseURL = package.directoryURL.standardizedFileURL
     let targetURL = baseURL.appendingPathComponent(normalized).standardizedFileURL
     guard
@@ -662,7 +740,7 @@ public struct ComposerAutoloadGenerator {
       throw ComposerAutoloadGenerationError.symbolicLink(targetURL)
     }
     if values.isRegularFile == true {
-      return targetURL.pathExtension.lowercased() == "php" ? [targetURL] : []
+      return ["php", "inc", "hh"].contains(targetURL.pathExtension.lowercased()) ? [targetURL] : []
     }
     guard values.isDirectory == true else {
       return []
@@ -684,7 +762,7 @@ public struct ComposerAutoloadGenerator {
       if resourceValues.isSymbolicLink == true {
         throw ComposerAutoloadGenerationError.symbolicLink(fileURL)
       }
-      if resourceValues.isRegularFile == true, fileURL.pathExtension.lowercased() == "php" {
+      if resourceValues.isRegularFile == true, ["php", "inc", "hh"].contains(fileURL.pathExtension.lowercased()) {
         files.append(fileURL)
       }
     }
@@ -701,15 +779,23 @@ public struct ComposerAutoloadGenerator {
     return values.filter { identifiers.insert($0.identifier).inserted }
   }
 
-  private static func declaredClasses(in fileURL: URL) throws -> [String] {
-    let source = try String(contentsOf: fileURL, encoding: .utf8)
+  private static func declaredClasses(in fileURL: URL) throws -> [Data] {
+    let data = try Data(contentsOf: fileURL)
+    let utf8 = String(data: data, encoding: .utf8)
+    let source = utf8 ?? String(String.UnicodeScalarView(data.map { UnicodeScalar($0) }))
     let tokens = PHPTokenScanner(source: source).tokens()
     var namespace = ""
-    var classes: [String] = []
+    var classes: [Data] = []
     var index = 0
     while index < tokens.count {
-      let token = tokens[index]
-      if token == "namespace" {
+      let token = tokens[index].lowercased()
+      if token == "namespace", index + 1 < tokens.count, tokens[index + 1] != "\\" {
+        let start = index + 1
+        let delimiter = tokens[start...].firstIndex(where: { $0 == ";" || $0 == "{" })
+        guard let delimiter, tokens[start..<delimiter].allSatisfy({ $0 == "\\" || Self.isPHPIdentifier($0) }) else {
+          index += 1
+          continue
+        }
         index += 1
         var components: [String] = []
         while index < tokens.count, tokens[index] != ";", tokens[index] != "{" {
@@ -720,13 +806,20 @@ public struct ComposerAutoloadGenerator {
         }
         namespace = components.joined(separator: "\\")
       } else if ["class", "interface", "trait", "enum"].contains(token) {
-        let previous = index > 0 ? tokens[index - 1] : ""
+        let previous = index > 0 ? tokens[index - 1].lowercased() : ""
         let memberAccessTokens = ["new", "$", ">", ":", "\\"]
-        if !memberAccessTokens.contains(previous), index + 1 < tokens.count,
-          Self.isPHPIdentifier(tokens[index + 1])
+        if !memberAccessTokens.contains(previous), index + 2 < tokens.count,
+          Self.isPHPIdentifier(tokens[index + 1]),
+          ["{", ":", "extends", "implements"].contains(tokens[index + 2].lowercased())
         {
           let name = tokens[index + 1]
-          classes.append(namespace.isEmpty ? name : "\(namespace)\\\(name)")
+          let fullName = namespace.isEmpty ? name : "\(namespace)\\\(name)"
+          if utf8 != nil {
+            classes.append(Data(fullName.utf8))
+          } else {
+            classes.append(Data(fullName.unicodeScalars.map { UInt8($0.value) }))
+          }
+          index += 1
         }
       }
       index += 1
@@ -735,12 +828,20 @@ public struct ComposerAutoloadGenerator {
   }
 
   private static func isPHPIdentifier(_ value: String) -> Bool {
-    value.range(of: #"^[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*$"#, options: .regularExpression)
-      != nil
+    guard let first = value.utf8.first, isIdentifierLetter(first) else { return false }
+    return value.utf8.dropFirst().allSatisfy { isIdentifierLetter($0) || (48...57).contains($0) }
+  }
+
+  private static func isIdentifierLetter(_ byte: UInt8) -> Bool {
+    (65...90).contains(byte) || (97...122).contains(byte) || byte == 95 || byte >= 128
   }
 
   private static func write(_ source: String, named name: String, to directory: URL) throws {
-    try Data(source.utf8).write(
+    try write(Data(source.utf8), named: name, to: directory)
+  }
+
+  private static func write(_ source: Data, named name: String, to directory: URL) throws {
+    try source.write(
       to: directory.appendingPathComponent(name),
       options: .atomic
     )
@@ -772,11 +873,8 @@ public struct ComposerAutoloadGenerator {
       """ + "\n"
   }
 
-  private static func classmapSource(_ map: [String: PHPPath]) -> String {
-    let entries = map.sorted { $0.key < $1.key }.map { name, path in
-      "    \(phpQuote(name)) => \(path.mapExpression),\n"
-    }.joined()
-    return """
+  private static func classmapSource(_ map: [Data: PHPPath]) -> Data {
+    let header = """
       <?php
 
       // autoload_classmap.php @generated by Composer
@@ -785,8 +883,26 @@ public struct ComposerAutoloadGenerator {
       $baseDir = dirname($vendorDir);
 
       return array(
-      \(entries));
-      """ + "\n"
+      """
+    var source = Data((header + "\n").utf8)
+    source.append(classmapEntries(map, useStaticPaths: false))
+    source.append(contentsOf: ");\n".utf8)
+    return source
+  }
+
+  private static func classmapEntries(_ map: [Data: PHPPath], useStaticPaths: Bool) -> Data {
+    var entries = Data()
+    let indent = useStaticPaths ? "        '" : "    '"
+    for (name, path) in map.sorted(by: { $0.key.lexicographicallyPrecedes($1.key) }) {
+      entries.append(contentsOf: indent.utf8)
+      for byte in name {
+        if byte == 92 || byte == 39 { entries.append(92) }
+        entries.append(byte)
+      }
+      let expression = useStaticPaths ? path.staticExpression : path.mapExpression
+      entries.append(contentsOf: "' => \(expression),\n".utf8)
+    }
+    return entries
   }
 
   private static func filesSource(_ files: [FileAutoload]) -> String {
@@ -828,13 +944,15 @@ public struct ComposerAutoloadGenerator {
   ) throws -> String {
     if case .object(let config)? = rootManifest["config"],
       let configured = config["autoloader-suffix"]?.stringValue,
-      !configured.isEmpty
+      Self.isValidAutoloaderSuffix(configured)
     {
       return configured
     }
 
     let existingAutoloadURL = vendorDirectoryURL.appendingPathComponent("autoload.php")
-    if let source = try? String(contentsOf: existingAutoloadURL, encoding: .utf8),
+    if (try? vendorDirectoryURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+      (try? existingAutoloadURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+      let source = try? String(contentsOf: existingAutoloadURL, encoding: .utf8),
       let expression = try? NSRegularExpression(
         pattern: #"ComposerAutoloaderInit([^:\s]+)::"#
       ),
@@ -842,7 +960,8 @@ public struct ComposerAutoloadGenerator {
         in: source,
         range: NSRange(source.startIndex..<source.endIndex, in: source)
       ),
-      let range = Range(match.range(at: 1), in: source)
+      let range = Range(match.range(at: 1), in: source),
+      Self.isValidAutoloaderSuffix(String(source[range]))
     {
       return String(source[range])
     }
@@ -858,6 +977,10 @@ public struct ComposerAutoloadGenerator {
     }
 
     return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+  }
+
+  private static func isValidAutoloaderSuffix(_ suffix: String) -> Bool {
+    suffix.range(of: #"^[a-zA-Z0-9_]+$"#, options: .regularExpression) != nil
   }
 
   private static func md5(_ value: String) -> String {
@@ -896,7 +1019,9 @@ public struct ComposerAutoloadGenerator {
   private static func realSource(
     suffix: String,
     hasFiles: Bool,
-    checksPlatform: Bool
+    checksPlatform: Bool,
+    authoritative: Bool,
+    prepend: Bool
   ) -> String {
     var source = """
     <?php
@@ -935,9 +1060,9 @@ public struct ComposerAutoloadGenerator {
             require __DIR__ . '/autoload_static.php';
             call_user_func(\\Composer\\Autoload\\ComposerStaticInit\(suffix)::getInitializer($loader));
 
-            $loader->register(true);
-
     """
+    if authoritative { source += "\n        $loader->setClassMapAuthoritative(true);" }
+    source += "\n        $loader->register(\(prepend ? "true" : "false"));\n"
     if hasFiles {
       source += "\n" + [
         "        $filesToLoad = \\Composer\\Autoload\\ComposerStaticInit\(suffix)::$files;",
@@ -966,9 +1091,9 @@ public struct ComposerAutoloadGenerator {
     suffix: String,
     psr4: [String: [PHPPath]],
     psr0: [String: [PHPPath]],
-    classmap: [String: PHPPath],
+    classmap: [Data: PHPPath],
     files: [FileAutoload]
-  ) -> String {
+  ) -> Data {
     var properties: [(String, String)] = []
     if !files.isEmpty {
       let entries = files.map {
@@ -1040,20 +1165,13 @@ public struct ComposerAutoloadGenerator {
       properties.append(("fallbackDirsPsr0", "array (\n\(entries)    )"))
     }
 
-    if !classmap.isEmpty {
-      let entries = classmap.sorted { $0.key < $1.key }.map {
-        "        \(phpQuote($0.key)) => \($0.value.staticExpression),\n"
-      }.joined()
-      properties.append(("classMap", "array (\n\(entries)    )"))
-    }
-
     let propertySource = properties.map {
       "    public static $\($0.0) = \($0.1);\n\n"
     }.joined()
-    let initializerSource = properties.filter { $0.0 != "files" }.map {
-      "            $loader->\($0.0) = ComposerStaticInit\(suffix)::$\($0.0);\n"
+    let initializerSource = (properties.map(\.0).filter { $0 != "files" } + ["classMap"]).map {
+      "            $loader->\($0) = ComposerStaticInit\(suffix)::$\($0);\n"
     }.joined()
-    return """
+    let header = """
       <?php
 
       // autoload_static.php @generated by Composer
@@ -1062,20 +1180,30 @@ public struct ComposerAutoloadGenerator {
 
       class ComposerStaticInit\(suffix)
       {
-      \(propertySource)    public static function getInitializer(ClassLoader $loader)
+      \(propertySource)    public static $classMap = array (
+      """
+    let footer = """
+          );
+
+          public static function getInitializer(ClassLoader $loader)
           {
               return \\Closure::bind(function () use ($loader) {
       \(initializerSource)
               }, null, ClassLoader::class);
           }
       }
-      """ + "\n"
+      """
+    var source = Data((header + "\n").utf8)
+    source.append(classmapEntries(classmap, useStaticPaths: true))
+    source.append(contentsOf: (footer + "\n").utf8)
+    return source
   }
 
   private static func platformCheckSource(
     rootManifest: ComposerManifest,
     projectDirectoryURL: URL,
-    includeDevelopmentPackages: Bool
+    includeDevelopmentPackages: Bool,
+    installedPackages: [ComposerLockedPackage]?
   ) throws -> String? {
     if case .object(let config)? = rootManifest["config"],
       config["platform-check"]?.boolValue == false
@@ -1090,7 +1218,13 @@ public struct ComposerAutoloadGenerator {
       constraints.append(php)
     }
     let lockURL = projectDirectoryURL.appendingPathComponent("composer.lock")
-    if let lock = try? ComposerLockFile.decode(from: Data(contentsOf: lockURL)) {
+    if let installedPackages {
+      for package in installedPackages {
+        let requirements = try package.requirements()
+        if let php = requirements["php"] { constraints.append(php) }
+        requires64BitPHP = requires64BitPHP || requirements["php-64bit"] != nil
+      }
+    } else if let lock = try? ComposerLockFile.decode(from: Data(contentsOf: lockURL)) {
       var packages = try lock.packages()
       if includeDevelopmentPackages {
         packages += try lock.packages(in: .development)
@@ -1184,7 +1318,7 @@ private struct PHPTokenScanner {
         characters[index + 1] == "/"
       {
         index = skipLine(in: characters, from: index + 2)
-      } else if character == "#" {
+      } else if character == "#", index + 1 == characters.count || characters[index + 1] != "[" {
         index = skipLine(in: characters, from: index + 1)
       } else if character == "/", index + 1 < characters.count,
         characters[index + 1] == "*"
@@ -1210,9 +1344,7 @@ private struct PHPTokenScanner {
           index += 1
         }
         let word = String(characters[start..<index])
-        let lowercased = word.lowercased()
-        let keywords = ["namespace", "class", "interface", "trait", "enum", "new"]
-        result.append(keywords.contains(lowercased) ? lowercased : word)
+        result.append(word)
       } else {
         result.append(String(character))
         index += 1
@@ -1223,7 +1355,7 @@ private struct PHPTokenScanner {
 
   private func skipLine(in characters: [Character], from start: Int) -> Int {
     var index = start
-    while index < characters.count, characters[index] != "\n" { index += 1 }
+    while index < characters.count, !characters[index].isNewline { index += 1 }
     return index
   }
 
@@ -1251,7 +1383,7 @@ private struct PHPTokenScanner {
 
   private func skipHeredoc(in characters: [Character], from start: Int) -> Int {
     var index = start
-    while index < characters.count, characters[index].isWhitespace, characters[index] != "\n" {
+    while index < characters.count, characters[index].isWhitespace, !characters[index].isNewline {
       index += 1
     }
     let quote: Character? = index < characters.count && ["'", "\""].contains(characters[index])
@@ -1265,17 +1397,18 @@ private struct PHPTokenScanner {
       index += 1
     }
     guard index > labelStart else { return start }
-    let label = String(characters[labelStart..<index])
+    let label = characters[labelStart..<index]
     if let quote, index < characters.count, characters[index] == quote { index += 1 }
     index = skipLine(in: characters, from: index)
     if index < characters.count { index += 1 }
     while index < characters.count {
-      let lineStart = index
-      let lineEnd = skipLine(in: characters, from: lineStart)
-      let line = String(characters[lineStart..<lineEnd])
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      if line == label || line == "\(label);" {
-        return lineEnd < characters.count ? lineEnd + 1 : lineEnd
+      let lineEnd = skipLine(in: characters, from: index)
+      while index < lineEnd, characters[index] == " " || characters[index] == "\t" { index += 1 }
+      let afterLabel = index + label.count
+      if afterLabel <= lineEnd, characters[index..<afterLabel].elementsEqual(label),
+        afterLabel == lineEnd || !isIdentifierPart(characters[afterLabel])
+      {
+        return afterLabel
       }
       index = lineEnd < characters.count ? lineEnd + 1 : lineEnd
     }
@@ -1284,5 +1417,9 @@ private struct PHPTokenScanner {
 
   private func isNonASCII(_ character: Character) -> Bool {
     character.unicodeScalars.contains { $0.value >= 128 }
+  }
+
+  private func isIdentifierPart(_ character: Character) -> Bool {
+    character.isLetter || character.isNumber || character == "_" || isNonASCII(character)
   }
 }

@@ -24,7 +24,7 @@ struct ComposerAutoloadGeneratorTests {
       withIntermediateDirectories: true
     )
     try Data(
-      #"{"name":"acme/library","autoload":{"psr-4":{"Acme\\Library\\":"src/"},"psr-0":{"Legacy_":"legacy/"},"files":["functions.php"],"classmap":["classmap/"]}}"#
+      #"{"name":"acme/library","autoload":{"psr-4":{"Acme\\Library\\":"src/"},"psr-0":{"Legacy_":"legacy/"},"files":["./functions.php"],"classmap":["classmap/"]}}"#
         .utf8
     ).write(to: packageURL.appendingPathComponent("composer.json"))
     let composerMetadataURL = vendorURL.appendingPathComponent("composer")
@@ -38,7 +38,7 @@ struct ComposerAutoloadGeneratorTests {
     ).write(to: composerMetadataURL.appendingPathComponent("installed.json"))
     try Data("<?php function acme_helper() {}".utf8)
       .write(to: packageURL.appendingPathComponent("functions.php"))
-    try Data(
+    var classmapSource = Data(
       """
       <?php
       namespace Acme\\Mapped;
@@ -46,7 +46,9 @@ struct ComposerAutoloadGeneratorTests {
       final class RealClass {}
       interface RealContract {}
       """.utf8
-    ).write(to: packageURL.appendingPathComponent("classmap/Types.php"))
+    )
+    classmapSource.append(contentsOf: [0x0a, 0x2f, 0x2f, 0xe9, 0x0a])
+    try classmapSource.write(to: packageURL.appendingPathComponent("classmap/Types.php"))
     let rootManifest = ComposerManifest(fields: [
       "name": .string("acme/project"),
       "autoload": .object([
@@ -164,7 +166,11 @@ struct ComposerAutoloadGeneratorTests {
     try Data(
       """
       <?php
-      namespace App;
+      namespace App\\Included;
+      #[Description(help: <<<'HELP'
+      class FakeAttributeType {}
+      HELP,
+      )]
       final class IncludedType {
           public function markup(): string {
               return <<<HTML
@@ -176,6 +182,8 @@ struct ComposerAutoloadGeneratorTests {
     ).write(to: includedURL.appendingPathComponent("IncludedType.php"))
     try Data("<?php namespace App; final class ExcludedType {}".utf8)
       .write(to: excludedURL.appendingPathComponent("ExcludedType.php"))
+    try Data("<?php namespace Wrong; class Misplaced {}".utf8)
+      .write(to: includedURL.appendingPathComponent("Misplaced.php"))
     let manifest = ComposerManifest(fields: [
       "config": .object(["optimize-autoloader": .bool(true)]),
       "autoload": .object([
@@ -195,9 +203,11 @@ struct ComposerAutoloadGeneratorTests {
       contentsOf: vendorURL.appendingPathComponent("composer/autoload_classmap.php"),
       encoding: .utf8
     )
-    #expect(classmap.contains("'App\\\\IncludedType'"))
+    #expect(classmap.contains("'App\\\\Included\\\\IncludedType'"))
     #expect(!classmap.contains("ExcludedType"))
     #expect(!classmap.contains("BogusType"))
+    #expect(!classmap.contains("FakeAttributeType"))
+    #expect(result.psrViolations.map(\.className) == ["Wrong\\Misplaced"])
   }
 
   @Test("Autoload paths cannot escape their package")

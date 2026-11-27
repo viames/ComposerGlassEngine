@@ -43,7 +43,7 @@ struct ComposerSecurityAdvisoryClientTests {
   func retainsUnsupportedConstraints() async throws {
     let transport = AdvisoryStubTransport(
       responseData: Data(
-        #"{"advisories":{"vendor/app":[{"advisoryId":"PKSA-test-3","packageName":"vendor/app","title":"Unknown range","link":null,"cve":null,"affectedVersions":"dev-main","sources":[],"reportedAt":null,"severity":null}]}}"#
+        #"{"advisories":{"vendor/app":[{"advisoryId":"PKSA-test-3","packageName":"vendor/app","title":"Unknown range","link":null,"cve":null,"affectedVersions":"invalid-range","sources":[],"reportedAt":null,"severity":null}]}}"#
           .utf8
       )
     )

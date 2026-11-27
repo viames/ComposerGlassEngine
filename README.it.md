@@ -8,8 +8,8 @@ ComposerGlass Engine è un motore indipendente e non ufficiale, scritto in
 Swift e progettato per essere compatibile con Composer. Non è affiliato al
 progetto Composer né approvato dai suoi responsabili.
 
-La baseline comportamentale attuale della serie `0.2.x` è Composer `2.10.3`, tag `2.10.3`, commit
-`f0de0bf90226853b841672f086d8b58b02332504`. Consulta
+La baseline comportamentale attuale della serie `0.2.x` è Composer `2.11.3`, tag `2.11.3`, commit
+`e4a580d4d41edb0eb5a470f441c9780ba49df75f`. Consulta
 [COMPOSER-UPSTREAM.it.md](COMPOSER-UPSTREAM.it.md) per il riferimento
 machine-readable e la procedura di confronto con le versioni future.
 
@@ -36,7 +36,7 @@ codice dei pacchetti scaricati.
   `composer.lock`, `content-hash` compatibile, serializzazione byte-identica,
   validazione e rilevamento dei duplicati.
 - **Risoluzione:** metadati Composer 2, versioni numeriche e di sviluppo,
-  operatori di vincolo comuni, stabilità, backtracking transitivo, alias,
+  operatori di vincolo comuni, stabilità, risoluzione SAT, alias,
   conflitti, sostituzioni, provider e pacchetti della piattaforma.
 - **Trasporto ed estrazione:** accesso esclusivamente HTTPS, cache condizionale,
   verifiche SHA-1/SHA-256, download ZIP limitati ed estrazione nativa
@@ -115,10 +115,10 @@ if let urlRepository = URL(string: "https://repo.packagist.org") {
 
 Il risolutore supporta versioni numeriche e di sviluppo, vincoli `require`
 principali e transitivi, pacchetti della piattaforma, livelli di stabilità,
-cicli, backtracking deterministico, alias dei rami, conflitti, sostituzioni e
-fornitori virtuali. La piena equivalenza con il risolutore SAT di Composer non
-rientra ancora in questa versione; i vincoli non supportati non vengono mai
-accettati implicitamente.
+cicli, alias dei rami, conflitti, sostituzioni e fornitori virtuali.
+Il risolutore SAT nativo propaga le clausole, apprende dai conflitti e torna
+direttamente al livello di decisione pertinente. La guida alla compatibilità
+documenta il profilo supportato e i confronti con Composer.
 
 Il downloader e l'estrattore accettano attualmente distribuzioni ZIP contenenti
 voci memorizzate o DEFLATE. Prima del riutilizzo viene verificato il contenuto

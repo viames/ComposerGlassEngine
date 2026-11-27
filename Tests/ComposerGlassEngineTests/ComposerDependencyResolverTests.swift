@@ -5,6 +5,47 @@ import Testing
 
 @Suite("Composer dependency resolver")
 struct ComposerDependencyResolverTests {
+  @Test("The root package can satisfy dependencies with its fixed replacement range")
+  func honorsRootReplacement() async throws {
+    let manifest = ComposerManifest(fields: [
+      "name": .string("vendor/application"),
+      "require": .object(["vendor/library": .string("^1")]),
+      "replace": .object(["vendor/polyfill": .string("^2")]),
+    ])
+    let metadata = try package("vendor/library", "1.0.0", requires: ["vendor/polyfill": "^2.1"])
+    let source = StubPackageSource(packages: ["vendor/library": [metadata]])
+    let resolution = try await ComposerDependencyResolver(source: source).resolve(manifest: manifest)
+    let lock = try ComposerLockGenerator().generate(
+      manifest: manifest, manifestData: manifest.encoded(), resolution: resolution
+    )
+    #expect(try lock.packages().map(\.name) == ["vendor/library"])
+  }
+
+  @Test("A root branch alias selects and pins the same distribution reference")
+  func honorsPinnedRootAlias() async throws {
+    let branch = try package(
+      "vendor/library", "dev-main",
+      additionalFields: [
+        "dist": .object([
+          "type": .string("zip"),
+          "url": .string("https://example.test/zipball/latest"),
+          "reference": .string("latest"),
+        ]),
+      ]
+    )
+    let user = try package("vendor/dependent", "1.0.0", requires: ["vendor/library": "^2.0"])
+    let source = StubPackageSource(packages: ["vendor/library": [branch], "vendor/dependent": [user]])
+    let requirement = "dev-main#0123456789 as 2.0.x-dev"
+    let manifest = ComposerManifest(fields: [
+      "require": .object(["vendor/library": .string(requirement), "vendor/dependent": .string("^1")]),
+    ])
+    let resolution = try await ComposerDependencyResolver(source: source).resolve(manifest: manifest)
+    let selected = try #require(resolution.packages.first { $0.package.name == "vendor/library" })
+    #expect(selected.package.distURL?.absoluteString == "https://example.test/zipball/0123456789")
+    #expect(selected.package.distReference == "0123456789")
+    #expect(resolution.aliases.first?.normalizedAlias == "2.0.9999999.9999999-dev")
+  }
+
   @Test("The highest compatible stable version is selected deterministically")
   func selectsHighestCompatibleVersion() async throws {
     let source = StubPackageSource(packages: [
@@ -363,8 +404,7 @@ struct ComposerDependencyResolverTests {
       guard case .tryingVersion(let package, _) = event else { return nil }
       return package
     }
-    #expect(attempts.filter { $0 == "vendor/independent" }.count == 1)
-    #expect(attempts.count <= 26)
+    #expect(attempts.isEmpty)
   }
 
   @Test("A cancelled resolution exits before exploring candidates")

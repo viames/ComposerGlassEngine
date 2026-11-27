@@ -5,6 +5,8 @@ public enum ComposerNativeInstallError: Error, Equatable, Sendable {
   case composerManifestMissing(URL)
   case composerLockMissing(URL)
   case staleLockFile
+  case conflictedLockFile
+  case missingLockedRequirement(ComposerResolutionRequirement)
 }
 
 public struct ComposerNativeInstallOptions: Equatable, Sendable {
@@ -23,6 +25,8 @@ public struct ComposerNativeInstallOptions: Equatable, Sendable {
 public enum ComposerNativeInstallEvent: Equatable, Sendable {
   case recovering
   case validating
+  case staleLockFile
+  case policySourcesUnavailable
   case downloading(package: String, completed: Int, total: Int)
   case installing(package: String, completed: Int, total: Int)
   case generatingAutoload
@@ -66,10 +70,12 @@ public actor ComposerNativeInstaller {
   private let binaryGenerator: ComposerBinaryGenerator
   private let fileManager: FileManager
   private let stateStorage: ComposerNativeStateStorage
+  private let policyRepository: ComposerRepositoryClient?
 
   public init(
     cacheDirectoryURL: URL,
-    stateStorage: ComposerNativeStateStorage = .applicationSupport
+    stateStorage: ComposerNativeStateStorage = .applicationSupport,
+    policyRepository: ComposerRepositoryClient? = nil
   ) throws {
     self.materializer = ComposerPackageMaterializer(
       downloader: try ComposerPackageDownloader(cacheDirectory: cacheDirectoryURL)
@@ -79,11 +85,13 @@ public actor ComposerNativeInstaller {
     self.binaryGenerator = ComposerBinaryGenerator()
     self.fileManager = FileManager()
     self.stateStorage = stateStorage
+    self.policyRepository = policyRepository
   }
 
   public init(
     downloader: ComposerPackageDownloader,
-    stateStorage: ComposerNativeStateStorage = .applicationSupport
+    stateStorage: ComposerNativeStateStorage = .applicationSupport,
+    policyRepository: ComposerRepositoryClient? = nil
   ) {
     self.materializer = ComposerPackageMaterializer(downloader: downloader)
     self.transaction = ComposerVendorTransaction(stateStorage: stateStorage)
@@ -91,11 +99,13 @@ public actor ComposerNativeInstaller {
     self.binaryGenerator = ComposerBinaryGenerator()
     self.fileManager = FileManager()
     self.stateStorage = stateStorage
+    self.policyRepository = policyRepository
   }
 
   public func install(
     projectDirectoryURL: URL,
     options: ComposerNativeInstallOptions = ComposerNativeInstallOptions(),
+    platform: ComposerResolutionPlatform? = nil,
     progress: (@Sendable (ComposerNativeInstallEvent) async -> Void)? = nil
   ) async throws -> ComposerNativeInstallResult {
     let projectURL = projectDirectoryURL.standardizedFileURL
@@ -122,8 +132,29 @@ public actor ComposerNativeInstaller {
     let manifestData = try Data(contentsOf: manifestURL)
     let manifest = try ComposerManifest.decode(from: manifestData)
     let lockFile = try ComposerLockFile.decode(from: Data(contentsOf: lockURL))
-    if options.requireFreshLockFile, try !lockFile.isFresh(for: manifestData) {
-      throw ComposerNativeInstallError.staleLockFile
+    if lockFile.contentHash == "VCS merge conflict detected. Please run `composer update --lock`." {
+      throw ComposerNativeInstallError.conflictedLockFile
+    }
+    if try !lockFile.isFresh(for: manifestData) {
+      if options.requireFreshLockFile { throw ComposerNativeInstallError.staleLockFile }
+      await progress?(.staleLockFile)
+    }
+    try ComposerLockedInstallation.validate(
+      manifest: manifest, lock: lockFile, includeDevelopment: options.includeDevelopmentPackages,
+      platform: platform
+    )
+    let policy = try ComposerProjectPolicy(manifest: manifest)
+    if policy.filterLists.values.contains(where: { $0.active(in: .install) }) {
+      let evaluator = ComposerPolicyEvaluator(policy: policy, repository: policyRepository)
+      let locked = try lockFile.packages()
+      let development = options.includeDevelopmentPackages ? try lockFile.packages(in: .development) : []
+      for package in locked + development {
+        try Task.checkCancellation()
+        if let finding = try await evaluator.filterFindings(for: package, in: .install).first {
+          throw ComposerPolicyError.blockedPackage(name: package.name, version: package.version, policy: finding.policy)
+        }
+      }
+      if await evaluator.incomplete { await progress?(.policySourcesUnavailable) }
     }
     let stateURL = try stateStorage.stateDirectory(
       for: projectURL,
@@ -145,11 +176,12 @@ public actor ComposerNativeInstaller {
       }
     }
 
+    let existingVendorURL = projectURL.appendingPathComponent("vendor", isDirectory: true)
     let materialized = try await materializer.materialize(
       lockFile,
       includeDevelopmentPackages: options.includeDevelopmentPackages,
       at: stagedVendorURL,
-      reusingPackagesFrom: projectURL.appendingPathComponent("vendor", isDirectory: true),
+      reusingPackagesFrom: existingVendorURL,
       reuseMetadataURL: stateURL.appendingPathComponent("package-reuse.json")
     ) { event in
       switch event {
@@ -166,7 +198,8 @@ public actor ComposerNativeInstaller {
       rootManifest: manifest,
       projectDirectoryURL: projectURL,
       vendorDirectoryURL: stagedVendorURL,
-      includeDevelopmentAutoload: options.includeDevelopmentPackages
+      includeDevelopmentAutoload: options.includeDevelopmentPackages,
+      previousVendorDirectoryURL: existingVendorURL
     )
     try Task.checkCancellation()
 

@@ -15,9 +15,8 @@ public struct ComposerConstraint: Equatable, Sendable {
     guard inlineAlias.count <= 2 else {
       throw ComposerConstraintError.invalidToken(value)
     }
-    let aliased = inlineAlias.count == 2 ? inlineAlias[1] : inlineAlias[0]
-    let normalizedAlias = normalizeDevelopmentAlias(aliased)
-    let stripped = stripStabilityFlag(from: normalizedAlias)
+    let aliased = inlineAlias[0]
+    let stripped = stripStabilityFlag(from: aliased)
     guard !stripped.isEmpty else {
       throw ComposerConstraintError.empty
     }
@@ -39,6 +38,27 @@ public struct ComposerConstraint: Equatable, Sendable {
   public func matches(_ version: ComposerVersion) -> Bool {
     groups.contains { group in
       group.allSatisfy { $0.matches(version) }
+    }
+  }
+
+  func overlaps(_ other: ComposerConstraint) -> Bool {
+    groups.contains { left in
+      other.groups.contains { right in
+        let comparisons = (left + right).compactMap { predicate -> (ComparisonOperator, ComposerVersion)? in
+          guard case .comparison(let op, let version) = predicate else { return nil }
+          return (op, version)
+        }
+        if let (_, exact) = comparisons.first(where: { $0.0 == .equal }) {
+          return (left + right).allSatisfy { $0.matches(exact) }
+        }
+        let lower = comparisons.filter { $0.0 == .greaterThan || $0.0 == .greaterThanOrEqual }
+          .map(\.1).max()
+        let upper = comparisons.filter { $0.0 == .lessThan || $0.0 == .lessThanOrEqual }
+          .map(\.1).min()
+        guard let lower, let upper else { return true }
+        if lower != upper { return lower < upper }
+        return (left + right).allSatisfy { $0.matches(lower) }
+      }
     }
   }
 
@@ -76,6 +96,11 @@ public struct ComposerConstraint: Equatable, Sendable {
   }
 
   private static func parseToken(_ token: String) throws -> [Predicate] {
+    let token = stripStabilityFlag(from: token)
+      .replacingOccurrences(of: #"(?i)(?<=\w)#[a-f0-9]+$"#, with: "", options: .regularExpression)
+    if let branch = ComposerDependencyResolver.parseBranchAlias(token) {
+      return [.comparison(.equal, branch)]
+    }
     if token == "*" || token.lowercased() == "x" {
       return [.always]
     }
@@ -286,22 +311,6 @@ public struct ComposerConstraint: Equatable, Sendable {
     }
     return String(value[..<atIndex]).trimmingCharacters(in: .whitespaces)
   }
-
-  private static func normalizeDevelopmentAlias(_ value: String) -> String {
-    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard trimmed.lowercased().hasSuffix("-dev") else {
-      return trimmed
-    }
-    let numeric = String(trimmed.dropLast(4))
-    guard
-      numeric.split(separator: ".").allSatisfy({ component in
-        component.allSatisfy(\.isNumber) || component.lowercased() == "x" || component == "*"
-      })
-    else {
-      return trimmed
-    }
-    return numeric + "@dev"
-  }
 }
 
 private enum Predicate: Equatable, Sendable {
@@ -311,9 +320,16 @@ private enum Predicate: Equatable, Sendable {
   func matches(_ candidate: ComposerVersion) -> Bool {
     switch self {
     case .always:
-      true
+      return true
     case .comparison(let comparisonOperator, let version):
-      switch comparisonOperator {
+      if candidate.branchName != nil || version.branchName != nil {
+        switch comparisonOperator {
+        case .equal: return candidate == version
+        case .notEqual: return candidate != version
+        default: return false
+        }
+      }
+      return switch comparisonOperator {
       case .equal:
         candidate == version
       case .notEqual:

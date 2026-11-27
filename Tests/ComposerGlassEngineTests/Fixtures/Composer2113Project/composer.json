@@ -1,0 +1,22 @@
+{
+    "name": "composerglass/parity-fixture",
+    "description": "Fixture for Composer 2.11.3 lockfile parity",
+    "license": "MIT",
+    "require": {
+        "php": "^8.2",
+        "monolog/monolog": "3.9.0",
+        "psr/log": "3.0.2"
+    },
+    "require-dev": {
+        "psr/container": "2.0.2"
+    },
+    "config": {
+        "policy": {
+            "advisories": {"audit": "report"}
+        },
+        "platform": {"php": "8.4.1"}
+    },
+    "extra": {
+        "description": "Caffè 😀 / esempio"
+    }
+}

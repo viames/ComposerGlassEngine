@@ -62,6 +62,28 @@ struct ComposerPackageDownloaderTests {
     #expect(try FileManager.default.contentsOfDirectory(atPath: cacheDirectory.path).isEmpty)
   }
 
+  @Test("Concurrent downloaders publish one complete cache entry")
+  func publishesArchiveAndDigestTogether() async throws {
+    let cacheDirectory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+    let payload = Data("shared archive".utf8)
+    let transport = StubArchiveTransport(payload: payload, waitForPeer: true)
+    let package = try downloadPackage()
+    let first = try ComposerPackageDownloader(cacheDirectory: cacheDirectory, transport: transport)
+    let second = try ComposerPackageDownloader(cacheDirectory: cacheDirectory, transport: transport)
+
+    async let left = first.archive(for: package)
+    async let right = second.archive(for: package)
+    let (a, b) = try await (left, right)
+
+    #expect(a.fileURL == b.fileURL)
+    #expect(a.sha256 == b.sha256)
+    #expect(a.wasCached != b.wasCached)
+    #expect(try Data(contentsOf: a.fileURL) == payload)
+    #expect(try await first.archive(for: package).wasCached)
+    #expect(await transport.requestCount == 2)
+  }
+
   @Test("Distribution and redirect URLs must remain HTTPS")
   func rejectsInsecureURLs() async throws {
     let cacheDirectory = try temporaryDirectory()
@@ -194,6 +216,8 @@ private actor StubArchiveTransport: ComposerPackageArchiveTransport {
   private let statusCode: Int
   private let headers: [String: String]
   private var configuredFinalURL: URL
+  private let waitForPeer: Bool
+  private var peer: CheckedContinuation<Void, Never>?
   private(set) var requestCount = 0
   private(set) var lastRequest: URLRequest?
   private(set) var maximumBytes: Int64?
@@ -202,12 +226,14 @@ private actor StubArchiveTransport: ComposerPackageArchiveTransport {
     payload: Data,
     statusCode: Int = 200,
     headers: [String: String] = [:],
-    finalURL: URL = URL(string: "https://dist.example.test/package.zip")!
+    finalURL: URL = URL(string: "https://dist.example.test/package.zip")!,
+    waitForPeer: Bool = false
   ) {
     self.payload = payload
     self.statusCode = statusCode
     self.headers = headers
     self.configuredFinalURL = finalURL
+    self.waitForPeer = waitForPeer
   }
 
   func download(
@@ -215,6 +241,14 @@ private actor StubArchiveTransport: ComposerPackageArchiveTransport {
     maximumBytes: Int64
   ) async throws -> ComposerPackageArchiveHTTPResponse {
     requestCount += 1
+    if waitForPeer {
+      if requestCount == 1 {
+        await withCheckedContinuation { peer = $0 }
+      } else {
+        peer?.resume()
+        peer = nil
+      }
+    }
     lastRequest = request
     self.maximumBytes = maximumBytes
     let temporaryURL = FileManager.default.temporaryDirectory

@@ -175,14 +175,25 @@ public actor ComposerPackageDownloader {
       withIntermediateDirectories: true
     )
     let cacheKey = Self.cacheKey(for: package, distributionURL: distributionURL)
-    let archiveURL = cacheDirectory.appendingPathComponent(cacheKey + ".zip")
-    let checksumURL = cacheDirectory.appendingPathComponent(cacheKey + ".sha256")
+    let entry = cacheDirectory.appendingPathComponent(cacheKey, isDirectory: true)
+    let archiveURL = entry.appendingPathComponent("package.zip")
+    let checksumURL = entry.appendingPathComponent("package.sha256")
 
     if fileManager.fileExists(atPath: archiveURL.path) {
       return try await cachedArchive(
         package: package,
         archiveURL: archiveURL,
         checksumURL: checksumURL,
+        expectedSHA1: expectedSHA1
+      )
+    }
+    let legacyArchive = cacheDirectory.appendingPathComponent(cacheKey + ".zip")
+    let legacyChecksum = cacheDirectory.appendingPathComponent(cacheKey + ".sha256")
+    if fileManager.fileExists(atPath: legacyArchive.path),
+      fileManager.fileExists(atPath: legacyChecksum.path)
+    {
+      return try await cachedArchive(
+        package: package, archiveURL: legacyArchive, checksumURL: legacyChecksum,
         expectedSHA1: expectedSHA1
       )
     }
@@ -226,13 +237,21 @@ public actor ComposerPackageDownloader {
       )
     }
 
+    let staging = cacheDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
+    defer { try? fileManager.removeItem(at: staging) }
+    try fileManager.moveItem(at: temporaryURL, to: staging.appendingPathComponent("package.zip"))
+    try Data(digests.sha256.utf8).write(to: staging.appendingPathComponent("package.sha256"))
     do {
-      try fileManager.moveItem(at: temporaryURL, to: archiveURL)
-      try Data(digests.sha256.utf8).write(to: checksumURL, options: .atomic)
+      // Publish the archive and checksum together. Another installer may have
+      // already published its own verified copy while this one downloaded.
+      try fileManager.moveItem(at: staging, to: entry)
     } catch {
-      try? fileManager.removeItem(at: archiveURL)
-      try? fileManager.removeItem(at: checksumURL)
-      throw error
+      guard fileManager.fileExists(atPath: archiveURL.path) else { throw error }
+      return try await cachedArchive(
+        package: package, archiveURL: archiveURL, checksumURL: checksumURL,
+        expectedSHA1: expectedSHA1
+      )
     }
 
     return ComposerDownloadedPackageArchive(

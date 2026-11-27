@@ -26,9 +26,10 @@ public struct ComposerLockGenerator: Sendable {
     let resolvedByName = Dictionary(
       uniqueKeysWithValues: resolution.packages.map { ($0.package.name, $0.package) }
     )
-    let runtimeNames = try reachablePackageNames(
+    let runtimeNames = try resolution.runtimePackageNames ?? reachablePackageNames(
       from: manifest.requirements(),
-      resolvedByName: resolvedByName
+      resolvedByName: resolvedByName,
+      fixedLinks: try manifest.fixedLinks()
     )
 
     var runtime: [ComposerLockedPackage] = []
@@ -38,11 +39,17 @@ public struct ComposerLockGenerator: Sendable {
       guard !package.name.isEmpty, !package.version.isEmpty else {
         throw ComposerLockGeneratorError.invalidResolvedPackage(package.name)
       }
-      let locked = try ComposerLockedPackage(
+      var locked = try ComposerLockedPackage(
         name: package.name,
         version: package.version,
         fields: composerLockFields(package.fields)
       )
+      let composerOrdered = Set([
+        "/source", "/dist", "/require", "/conflict", "/provide", "/replace", "/require-dev", "/suggest",
+      ])
+      locked.jsonKeyOrders = package.jsonKeyOrders.filter {
+        !$0.key.isEmpty && !composerOrdered.contains($0.key)
+      }
       if runtimeNames.contains(package.name) {
         runtime.append(locked)
       } else {
@@ -59,10 +66,11 @@ public struct ComposerLockGenerator: Sendable {
         .string("This file is @generated automatically"),
       ]),
       "aliases": .array(
-        resolution.aliases.map { alias in
+        resolution.aliases.filter(\.declaredByRoot).map { alias in
           .object([
             "package": .string(alias.package),
-            "version": .string(alias.version),
+            "version": .string(["dev-master", "dev-trunk", "dev-default"].contains(alias.version)
+              ? "9999999-dev" : alias.version),
             "alias": .string(alias.alias),
             "alias_normalized": .string(alias.normalizedAlias),
           ])
@@ -70,7 +78,10 @@ public struct ComposerLockGenerator: Sendable {
       ),
       "minimum-stability": .string(manifest.minimumStability ?? "stable"),
       "stability-flags": .object(
-        stabilityFlags(in: runtimeRequirements.merging(developmentRequirements) { _, new in new })
+        stabilityFlags(
+          in: runtimeRequirements.merging(developmentRequirements) { first, _ in first },
+          minimum: manifest.minimumStability ?? "stable"
+        )
       ),
       "prefer-stable": .bool(manifest.preferStable ?? false),
       "prefer-lowest": .bool(false),
@@ -79,7 +90,9 @@ public struct ComposerLockGenerator: Sendable {
       "plugin-api-version": .string(pluginAPIVersion),
     ]
 
-    if case .object(let config)? = manifest["config"], let platform = config["platform"] {
+    if case .object(let config)? = manifest["config"], let platform = config["platform"],
+      platform != .null, platform != .object([:]), platform != .array([])
+    {
       fields["platform-overrides"] = platform
     }
 
@@ -89,6 +102,12 @@ public struct ComposerLockGenerator: Sendable {
       developmentPackages: development,
       fields: fields
     )
+    let runtimeOrder = try manifest.orderedRequirements(in: .runtime).map(\.0)
+    let developmentOrder = try manifest.orderedRequirements(in: .development).map(\.0)
+    lockFile.orderKeys(runtimeOrder, for: "platform")
+    lockFile.orderKeys(developmentOrder, for: "platform-dev")
+    lockFile.orderKeys(runtimeOrder + developmentOrder.filter { !runtimeOrder.contains($0) }, for: "stability-flags")
+    lockFile.orderKeys(manifest.jsonKeys(at: "/config/platform"), for: "platform-overrides")
     if let existingLock {
       try lockFile.preserveJSONKeyOrder(from: existingLock)
     }
@@ -101,6 +120,7 @@ public struct ComposerLockGenerator: Sendable {
     let allowed = Set([
       "name", "version", "target-dir", "source", "dist",
       "require", "conflict", "provide", "replace", "require-dev", "suggest", "time",
+      "published-time",
       "default-branch", "bin", "type", "extra", "autoload", "autoload-dev",
       "notification-url", "include-path", "php-ext", "archive", "scripts", "license",
       "authors", "description", "homepage", "keywords", "repositories", "support",
@@ -108,10 +128,17 @@ public struct ComposerLockGenerator: Sendable {
     ])
     var fields = source.reduce(into: [String: JSONValue]()) { result, item in
       guard allowed.contains(item.key) else { return }
+      guard item.value != .null else { return }
       if case .array(let values) = item.value, values.isEmpty { return }
       if case .object(let values) = item.value, values.isEmpty { return }
       if item.key == "homepage", item.value.stringValue?.isEmpty == true { return }
       result[item.key] = item.value
+    }
+    for key in ["source", "dist"] {
+      if case .object(var location)? = fields[key] {
+        location = location.filter { $0.value != .null }
+        fields[key] = location.isEmpty ? nil : .object(location)
+      }
     }
     if case .array(let keywords)? = fields["keywords"],
       keywords.allSatisfy({ $0.stringValue != nil })
@@ -120,20 +147,35 @@ public struct ComposerLockGenerator: Sendable {
         keywords.sorted { $0.stringValue! < $1.stringValue! }
       )
     }
+    if case .object(var options)? = fields["transport-options"] {
+      // The native downloader never uses repository-provided HTTP headers.
+      // Avoid copying potentially sensitive values into tracked project files.
+      if case .object(var http)? = options["http"] {
+        http.removeValue(forKey: "header")
+        options["http"] = http.isEmpty ? nil : .object(http)
+      }
+      options.removeValue(forKey: "prevent_url_access_callable")
+      options.removeValue(forKey: "prevent_ip_access_callable")
+      fields["transport-options"] = options.isEmpty ? nil : .object(options)
+    }
     return fields
   }
 
   private func reachablePackageNames(
     from rootRequirements: [String: String],
-    resolvedByName: [String: ComposerRepositoryPackage]
+    resolvedByName: [String: ComposerRepositoryPackage],
+    fixedLinks: [String: ComposerConstraint]
   ) throws -> Set<String> {
     var reachable = Set<String>()
-    var pending = rootRequirements.keys
-      .filter { !ComposerPlatformPackage.isPlatformName($0) }
-      .sorted()
+    var pending = rootRequirements.sorted { $0.key > $1.key }
 
-    while let requiredName = pending.first {
-      pending.removeFirst()
+    while let (requiredName, requirement) = pending.popLast() {
+      if ComposerPlatformPackage.isPlatformName(requiredName) { continue }
+      if let fixed = fixedLinks[requiredName],
+        try ComposerConstraint.parse(requirement).overlaps(fixed)
+      {
+        continue
+      }
       let package: ComposerRepositoryPackage
       if let direct = resolvedByName[requiredName] {
         package = direct
@@ -150,42 +192,28 @@ public struct ComposerLockGenerator: Sendable {
       guard reachable.insert(package.name).inserted else {
         continue
       }
-      let dependencies = try package.requirements().keys
-        .filter { !ComposerPlatformPackage.isPlatformName($0) }
-        .sorted()
-      pending.append(contentsOf: dependencies)
+      pending.append(contentsOf: try package.requirements().sorted { $0.key > $1.key })
     }
     return reachable
   }
 
   private func platformRequirements(in requirements: [String: String]) -> [String: JSONValue] {
-    requirements.reduce(into: [:]) { result, requirement in
+    return requirements.reduce(into: [:]) { result, requirement in
       if ComposerPlatformPackage.isPlatformName(requirement.key) {
         result[requirement.key] = .string(requirement.value)
       }
     }
   }
 
-  private func stabilityFlags(in requirements: [String: String]) -> [String: JSONValue] {
-    requirements.reduce(into: [:]) { result, requirement in
-      guard let value = Self.stabilityFlagValue(in: requirement.value) else {
+  private func stabilityFlags(in requirements: [String: String], minimum: String) -> [String: JSONValue] {
+    let minimumStability = (try? ComposerDependencyResolver.parseStability(minimum)) ?? .stable
+    return requirements.reduce(into: [:]) { result, requirement in
+      guard let stability = ComposerDependencyResolver.stabilityFlag(in: requirement.value),
+        requirement.value.contains("@") || stability <= minimumStability
+      else {
         return
       }
-      result[requirement.key] = .number(Double(value))
-    }
-  }
-
-  private static func stabilityFlagValue(in constraint: String) -> Int? {
-    guard let marker = constraint.lastIndex(of: "@") else {
-      return nil
-    }
-    switch constraint[constraint.index(after: marker)...].lowercased() {
-    case "stable": return 0
-    case "rc": return 5
-    case "beta": return 10
-    case "alpha": return 15
-    case "dev": return 20
-    default: return nil
+      result[requirement.key] = .number(Double((ComposerStability.stable.rawValue - stability.rawValue) * 5))
     }
   }
 }

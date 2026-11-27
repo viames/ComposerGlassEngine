@@ -20,8 +20,7 @@ public enum ComposerStability: Int, Comparable, Codable, Sendable {
   }
 }
 
-/// A normalized numeric Composer version. Composer branch aliases such as
-/// `dev-main` are intentionally represented outside this type.
+/// A normalized Composer version or an unversioned named development branch.
 public struct ComposerVersion: Hashable, Comparable, Codable, Sendable,
   CustomStringConvertible
 {
@@ -38,8 +37,18 @@ public struct ComposerVersion: Hashable, Comparable, Codable, Sendable,
     guard !trimmed.isEmpty else {
       throw ComposerVersionError.empty
     }
-    guard !trimmed.lowercased().hasPrefix("dev-") else {
-      throw ComposerVersionError.unsupportedBranch(trimmed)
+    if trimmed.lowercased().hasPrefix("dev-") {
+      guard trimmed.count > 4, !trimmed.contains(where: \.isWhitespace) else {
+        throw ComposerVersionError.unsupportedBranch(trimmed)
+      }
+      major = 0
+      minor = 0
+      patch = 0
+      build = 0
+      stability = .development
+      stabilityNumber = 0
+      original = "dev-" + trimmed.dropFirst(4)
+      return
     }
 
     let withoutPrefix: Substring =
@@ -132,7 +141,27 @@ public struct ComposerVersion: Hashable, Comparable, Codable, Sendable,
     original.split(separator: "+", maxSplits: 1)[0].contains("-")
   }
 
+  var branchName: String? {
+    original.hasPrefix("dev-") ? original : nil
+  }
+
+  var normalized: String {
+    if let branchName { return branchName }
+    let number = [major, minor, patch, build].map(String.init).joined(separator: ".")
+    let suffix: String
+    switch stability {
+    case .development: suffix = "-dev"
+    case .alpha: suffix = "-alpha"
+    case .beta: suffix = "-beta"
+    case .releaseCandidate: suffix = "-RC"
+    case .stable: suffix = stabilityNumber > 0 ? "-patch" : ""
+    }
+    return number + suffix + (stabilityNumber > 0 ? String(stabilityNumber) : "")
+  }
+
   public static func < (lhs: ComposerVersion, rhs: ComposerVersion) -> Bool {
+    if let branch = lhs.branchName { return rhs.branchName.map { branch < $0 } ?? true }
+    if rhs.branchName != nil { return false }
     let lhsNumbers = [lhs.major, lhs.minor, lhs.patch, lhs.build]
     let rhsNumbers = [rhs.major, rhs.minor, rhs.patch, rhs.build]
 
@@ -146,12 +175,14 @@ public struct ComposerVersion: Hashable, Comparable, Codable, Sendable,
   }
 
   public static func == (lhs: ComposerVersion, rhs: ComposerVersion) -> Bool {
-    lhs.major == rhs.major && lhs.minor == rhs.minor && lhs.patch == rhs.patch
+    lhs.branchName == rhs.branchName
+      && lhs.major == rhs.major && lhs.minor == rhs.minor && lhs.patch == rhs.patch
       && lhs.build == rhs.build && lhs.stability == rhs.stability
       && lhs.stabilityNumber == rhs.stabilityNumber
   }
 
   public func hash(into hasher: inout Hasher) {
+    hasher.combine(branchName)
     hasher.combine(major)
     hasher.combine(minor)
     hasher.combine(patch)

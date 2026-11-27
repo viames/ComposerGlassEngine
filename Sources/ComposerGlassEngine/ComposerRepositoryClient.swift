@@ -32,13 +32,14 @@ public protocol ComposerRepositoryTransport: Sendable {
 
 public struct URLSessionComposerRepositoryTransport: ComposerRepositoryTransport {
   private let session: URLSession
+  private static let redirectPolicy = ComposerRepositoryRedirectPolicy()
 
-  public init(session: URLSession = .shared) {
+  public init(session: URLSession = URLSession(configuration: .ephemeral)) {
     self.session = session
   }
 
   public func response(for request: URLRequest) async throws -> ComposerHTTPResponse {
-    let (data, response) = try await session.data(for: request)
+    let (data, response) = try await session.data(for: request, delegate: Self.redirectPolicy)
     guard let response = response as? HTTPURLResponse, let finalURL = response.url else {
       throw ComposerRepositoryError.invalidResponse
     }
@@ -54,6 +55,26 @@ public struct URLSessionComposerRepositoryTransport: ComposerRepositoryTransport
       headers: headers,
       finalURL: finalURL
     )
+  }
+}
+
+private final class ComposerRepositoryRedirectPolicy: NSObject, URLSessionTaskDelegate {
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest
+  ) async -> URLRequest? {
+    guard let target = request.url, let source = response.url,
+      target.scheme == "https", target.user == nil, target.password == nil
+    else { return nil }
+    guard source.host != target.host || (source.port ?? 443) != (target.port ?? 443) else {
+      return request
+    }
+    guard task.originalRequest?.httpMethod == "GET" else { return nil }
+    var redirected = request
+    for header in ["Authorization", "Proxy-Authorization", "Cookie"] {
+      redirected.setValue(nil, forHTTPHeaderField: header)
+    }
+    return redirected
   }
 }
 
@@ -222,10 +243,42 @@ public actor ComposerRepositoryClient {
     expectedName: String,
     template: String
   ) async throws -> [ComposerRepositoryPackage] {
+    guard let data = try await fetchPackageDocument(fileName: fileName, template: template, allowStale: true) else {
+      return []
+    }
+    return try decodePackages(data, expectedName: expectedName)
+  }
+
+  func policyDocument(named package: String) async throws -> [String: JSONValue] {
+    let index = try await loadIndex()
+    guard index.mayContain(package: package), let template = index.metadataURLTemplate,
+      let data = try await fetchPackageDocument(fileName: package, template: template, allowStale: false)
+    else { return [:] }
+    guard let document = try JSONDecoder().decode(JSONValue.self, from: data).objectValue else {
+      throw ComposerPolicyError.invalidResponse
+    }
+    return document
+  }
+
+  func policyFilterSummary() async throws -> [String: JSONValue]? {
+    let index = try await loadIndex()
+    guard let rawURL = index["filter"]?.objectValue?["summary-url"]?.stringValue,
+      let url = URL(string: rawURL, relativeTo: repositoryURL.metadataBaseURL())?.absoluteURL
+    else { return nil }
+    let response = try await fetch(url, cached: nil)
+    guard response.statusCode == 200,
+      let lists = try JSONDecoder().decode(JSONValue.self, from: response.data).objectValue?["filter"]?.objectValue
+    else { throw ComposerPolicyError.invalidResponse }
+    return lists
+  }
+
+  private func fetchPackageDocument(
+    fileName: String, template: String, allowStale: Bool
+  ) async throws -> Data? {
     let url = try metadataURL(template: template, packageFileName: fileName)
     let cacheKey = fileName
     if missingPackageFiles.contains(cacheKey) {
-      return []
+      return nil
     }
     let cached = packageCache[cacheKey] ?? cachedDocumentFromDisk(for: cacheKey)
     if let cached, packageCache[cacheKey] == nil {
@@ -235,14 +288,15 @@ public actor ComposerRepositoryClient {
       metadataCacheValidityInterval > 0,
       Date().timeIntervalSince(cached.storedAt) < metadataCacheValidityInterval
     {
-      return try decodePackages(cached.data, expectedName: expectedName)
+      return cached.data
     }
     let response: ComposerHTTPResponse
     do {
       response = try await fetch(url, cached: cached)
     } catch {
-      if let cached {
-        return try decodePackages(cached.data, expectedName: expectedName)
+      try Task.checkCancellation()
+      if allowStale, let cached {
+        return cached.data
       }
       throw error
     }
@@ -257,7 +311,7 @@ public actor ComposerRepositoryClient {
       )
       packageCache[cacheKey] = document
       storeCachedDocument(document, for: cacheKey)
-      return try decodePackages(document.data, expectedName: expectedName)
+      return document.data
     case 304:
       guard let cached else {
         throw ComposerRepositoryError.invalidResponse
@@ -269,10 +323,10 @@ public actor ComposerRepositoryClient {
       )
       packageCache[cacheKey] = refreshed
       storeCachedDocument(refreshed, for: cacheKey)
-      return try decodePackages(cached.data, expectedName: expectedName)
+      return refreshed.data
     case 404:
       missingPackageFiles.insert(cacheKey)
-      return []
+      return nil
     default:
       throw ComposerRepositoryError.unexpectedStatus(response.statusCode)
     }
@@ -299,10 +353,45 @@ public actor ComposerRepositoryClient {
     } else {
       versions = rawVersions
     }
-    return try ComposerRepositoryPackage.decodeCollection(
+    var packages = try ComposerRepositoryPackage.decodeCollection(
       versions,
       expectedName: expectedName
     )
+    let prefix = "/packages/" + expectedName.replacingOccurrences(of: "/", with: "~1") + "/"
+    var ordersByVersion: [String: [String: [String]]] = [:]
+    for (path, order) in JSONKeyOrderParser.parse(data) where path.hasPrefix(prefix) {
+      let suffix = path.dropFirst(prefix.count)
+      guard let separator = suffix.firstIndex(of: "/") else { continue }
+      let versionKey = String(suffix[..<separator])
+      ordersByVersion[versionKey, default: [:]][String(suffix[separator...])] = order
+    }
+
+    switch rawVersions {
+    case .array(let raw):
+      var orders: [String: [String]] = [:]
+      for index in packages.indices {
+        if root["minified"] == .string("composer/2.0") {
+          let changed = Set(raw[index].objectValue?.keys.map { "/" + $0 } ?? [])
+          orders = orders.filter { path, _ in
+            let topLevel = "/" + path.dropFirst().prefix { $0 != "/" }
+            return !changed.contains(topLevel)
+          }
+        } else {
+          orders.removeAll(keepingCapacity: true)
+        }
+        orders.merge(ordersByVersion[String(index)] ?? [:]) { _, new in new }
+        packages[index].jsonKeyOrders = orders
+      }
+    case .object(let raw):
+      for (index, key) in raw.keys.sorted().enumerated() {
+        let escaped = key.replacingOccurrences(of: "~", with: "~0")
+          .replacingOccurrences(of: "/", with: "~1")
+        packages[index].jsonKeyOrders = ordersByVersion[escaped] ?? [:]
+      }
+    default:
+      break
+    }
+    return packages
   }
 
   private func cachedDocumentFromDisk(for key: String) -> CachedDocument? {

@@ -33,10 +33,13 @@ struct ComposerVersionTests {
     #expect(try ComposerVersion("1.2.3+one") == ComposerVersion("1.2.3+two"))
   }
 
-  @Test("Branches are explicit unsupported input")
-  func rejectsBranchVersions() {
-    #expect(throws: ComposerVersionError.unsupportedBranch("dev-main")) {
-      try ComposerVersion("dev-main")
-    }
+  @Test("Named development branches preserve their identity")
+  func matchesNamedBranches() throws {
+    let main = try ComposerVersion("dev-main")
+    let other = try ComposerVersion("dev-other")
+    #expect(main.stability == .development)
+    #expect(main != other)
+    #expect(try ComposerConstraint.parse("dev-main#0123456789").matches(main))
+    #expect(try !ComposerConstraint.parse("<1.0").matches(main))
   }
 }

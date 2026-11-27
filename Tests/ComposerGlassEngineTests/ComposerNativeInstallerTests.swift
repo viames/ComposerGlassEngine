@@ -165,6 +165,39 @@ struct ComposerNativeInstallerTests {
       )
     )
   }
+
+  @Test("Locked install warns for compatible drift and rejects an unsatisfied root")
+  func verifiesStaleLockRequirements() async throws {
+    let project = try zipTemporaryDirectory()
+    defer { removeNativeTestArtifacts(for: project) }
+    let manifestURL = project.appendingPathComponent("composer.json")
+    let lockURL = project.appendingPathComponent("composer.lock")
+    try Data(#"{"name":"root/project"}"#.utf8).write(to: manifestURL)
+    let lock = try ComposerLockFile(contentHash: String(repeating: "0", count: 32))
+    let originalLock = try lock.encoded()
+    try originalLock.write(to: lockURL)
+    let installer = ComposerNativeInstaller(
+      downloader: try ComposerPackageDownloader(
+        cacheDirectory: project.appendingPathComponent("cache"),
+        transport: NativeInstallerTransport(payload: Data())
+      ),
+      stateStorage: nativeTestStateStorage(for: project)
+    )
+    let events = NativeInstallerEvents()
+    let options = ComposerNativeInstallOptions(requireFreshLockFile: false)
+    _ = try await installer.install(projectDirectoryURL: project, options: options) { event in
+      await events.append(event)
+    }
+    #expect(await events.values.contains(.staleLockFile))
+
+    try Data(#"{"name":"root/project","require":{"vendor/absent":"^1"}}"#.utf8).write(to: manifestURL)
+    await #expect(throws: ComposerNativeInstallError.missingLockedRequirement(
+      .init(package: "vendor/absent", constraint: "^1")
+    )) {
+      try await installer.install(projectDirectoryURL: project, options: options)
+    }
+    #expect(try Data(contentsOf: lockURL) == originalLock)
+  }
 }
 
 private actor NativeInstallerTransport: ComposerPackageArchiveTransport {

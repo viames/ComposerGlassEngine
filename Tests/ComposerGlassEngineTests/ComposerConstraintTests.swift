@@ -63,6 +63,6 @@ struct ComposerConstraintTests {
     )
 
     #expect(try ComposerConstraint.parse("1.2.x-dev").matches(version))
-    #expect(try ComposerConstraint.parse("dev-main as 1.2.x-dev").matches(version))
+    #expect(try ComposerConstraint.parse("dev-main as 1.2.x-dev").matches(ComposerVersion("dev-main")))
   }
 }

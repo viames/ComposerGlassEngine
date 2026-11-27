@@ -63,17 +63,17 @@ public struct ComposerUpstreamReference: Codable, Equatable, Sendable {
   /// compatibility baseline moves to another Composer release.
   public static let current = ComposerUpstreamReference(
     schemaVersion: 1,
-    engineVersion: "0.1.0",
-    verifiedOn: "2026-09-10",
+    engineVersion: "0.2.0",
+    verifiedOn: "2026-11-27",
     compatibilityProfile: "app-store-safe-native-subset",
     composer: ComposerUpstreamRelease(
-      version: "2.10.3",
-      releaseDate: "2026-08-27",
-      tag: "2.10.3",
-      commit: "f0de0bf90226853b841672f086d8b58b02332504",
+      version: "2.11.3",
+      releaseDate: "2026-11-24",
+      tag: "2.11.3",
+      commit: "e4a580d4d41edb0eb5a470f441c9780ba49df75f",
       repositoryURL: "https://github.com/composer/composer",
-      releaseURL: "https://github.com/composer/composer/releases/tag/2.10.3",
-      changelogURL: "https://github.com/composer/composer/blob/2.10.3/CHANGELOG.md"
+      releaseURL: "https://github.com/composer/composer/releases/tag/2.11.3",
+      changelogURL: "https://github.com/composer/composer/blob/2.11.3/CHANGELOG.md"
     ),
     implementedAreas: [
       "autoload-generation",
@@ -105,6 +105,6 @@ public struct ComposerUpstreamReference: Codable, Equatable, Sendable {
 /// baseline. Keep these values synchronized with `current`.
 public enum ComposerUpstreamPlatformVersions {
   public static let composer = ComposerUpstreamReference.current.composer.version
-  public static let pluginAPI = "2.9.0"
+  public static let pluginAPI = "2.11.0"
   public static let runtimeAPI = "2.2.2"
 }
